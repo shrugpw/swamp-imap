@@ -3001,7 +3001,7 @@ export async function buildRawSource(
 /** Provider-agnostic IMAP inspection (read-only) + gated write model. */
 export const model = {
   type: "@shrug/imap",
-  version: "2026.11.10.1",
+  version: "2026.12.30.1",
   description:
     "Provider-agnostic IMAP over imapflow: read-only listFolders/sync " +
     "(EXAMINE; folder tree + header/envelope-only snapshots, no bodies) and " +
