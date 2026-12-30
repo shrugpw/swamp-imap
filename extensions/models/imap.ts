@@ -166,7 +166,7 @@ import PostalMime from "npm:postal-mime@2.7.2";
 // multi-MB PDFs this method targets, so a real streaming codec is required.
 // Pinned per repo rule 7 (no deno.json/deno.lock here, so the pin lives inline
 // at the import site). sha256 uses the built-in Web Crypto global, NOT a dep.
-import { encodeBase64 } from "jsr:@std/encoding@1.0.11/base64";
+import { decodeBase64, encodeBase64 } from "jsr:@std/encoding@1.0.11/base64";
 
 // ---------------------------------------------------------------------------
 // Global arguments (connection + vaulted credential)
@@ -489,6 +489,201 @@ const AppliedSchema = z.object({
   retrievedAt: z.iso.datetime(),
 });
 
+/**
+ * One captured raw-RFC822 message, produced by `fetchMessage` when
+ * `persistRaw: true`. Unlike {@link MessageBodySchema} (a DECODED body, 1MB
+ * cap, for triage), this carries the EXACT original bytes so a later `append`
+ * can IMAP APPEND the message faithfully into another account. It has its OWN
+ * whole-message byte cap ({@link MAX_RAW_BYTES}), NOT the 1MB body cap -- so it
+ * captures mail that `messageBody` withholds, closing the ">1MB silent-drop"
+ * gap. Records have a FINITE (30d) lifetime so third-party source bytes do not
+ * persist forever; `sourceBase64` is never logged.
+ *
+ * Three non-full-capture outcomes are each WITNESSED, never a silent null, so
+ * `append`'s positive-full-capture guard can tell a true capture from a gap:
+ *   - OVER-CAP: `withheld: true` + `withheldReason`, `sourceBase64`/`sha256`
+ *     null, `sourceBytes` = the over-cap size. `truncated` stays false (a raw
+ *     message is withheld whole, never byte-truncated).
+ *   - NO-SOURCE: the UID was requested under the cap but the server returned no
+ *     source (expunged/vanished) -- `error` = {@link SOURCE_NOT_RETURNED},
+ *     `sourceBase64`/`sha256` null, `withheld`/`truncated` false.
+ *   - (reserved) `truncated: true` would witness any future partial-source
+ *     path; the current capture never truncates, so it is always false on a
+ *     clean record and declared only so the guard evaluates it explicitly.
+ */
+const RawSourceSchema = z.object({
+  folder: z.string(),
+  uid: z.number().int(),
+  uidValidity: z.number().int().nullable().describe(
+    "The folder's live UIDVALIDITY at capture, or null if the server reported " +
+      "none. `append` cross-checks it against sourceUidValidity (fail-closed).",
+  ),
+  messageId: z.string().nullable().describe(
+    "The message's Message-ID header, or null. NOT used as the copy identity " +
+      "(sha256 content identity is); kept for human traceability only.",
+  ),
+  flags: z.array(z.string()).describe(
+    "The message's flags at capture. APPEND SETS the initial flag set, so " +
+      "system flags are in scope; `\\Recent`/`\\*` are stripped at append time.",
+  ),
+  internalDate: z.string().nullable().describe(
+    "The message's INTERNALDATE as an ISO-8601 absolute instant, or null if " +
+      "the server reported none. Preserved so an APPEND keeps the original " +
+      "received time.",
+  ),
+  sourceBase64: z.string().nullable().describe(
+    "base64 of the EXACT raw RFC822 source bytes on a full capture; null when " +
+      "withheld (over cap) or no source was returned. NEVER logged.",
+  ),
+  sourceBytes: z.number().int().describe(
+    "The raw source byte count: the server's RFC822.SIZE on the over-cap " +
+      "path, else the actual fetched source length -- recorded even when " +
+      "withheld so the decision is never silent.",
+  ),
+  sha256: z.string().nullable().describe(
+    "Lowercase hex SHA-256 over the raw source bytes (Web Crypto); null when " +
+      "withheld or no source. This IS the copy identity `append` de-dupes on.",
+  ),
+  withheld: z.boolean().describe(
+    "true when the raw source was deliberately NOT captured for size " +
+      "(over MAX_RAW_BYTES). A withheld record can never be appended.",
+  ),
+  withheldReason: z.string().nullable().describe(
+    "Why the source was withheld (set only when withheld=true), else null.",
+  ),
+  truncated: z.boolean().describe(
+    "Reserved witness for any partial-source path; the capture never " +
+      "truncates a raw message (it withholds whole), so this is always false " +
+      "on a clean record. Declared so append's full-capture guard evaluates it.",
+  ),
+  error: z.string().nullable().describe(
+    "Set when the UID was absent or the source was not returned (" +
+      "SOURCE_NOT_RETURNED); null on a clean full capture or a clean withhold.",
+  ),
+  retrievedAt: z.iso.datetime(),
+});
+
+/** One captured raw message record with source bytes. */
+export type RawSource = z.infer<typeof RawSourceSchema>;
+
+/** One per-UID row in an append preview/result. */
+const AppendItemSchema = z.object({
+  uid: z.number().int().describe(
+    "The SOURCE UID the raw record was captured under",
+  ),
+  sha256: z.string().describe("The content identity (raw-source SHA-256)"),
+  messageId: z.string().nullable(),
+  flags: z.array(z.string()).describe(
+    "The settable flags APPEND will/ did set",
+  ),
+  internalDate: z.string().nullable(),
+  sourceBytes: z.number().int(),
+  appendUid: z.number().int().nullable().optional().describe(
+    "The server's APPENDUID (result path only); null/absent when the server " +
+      "returned no UIDPLUS (then the landing is recorded unverifiable).",
+  ),
+});
+
+/** One reason the WHOLE append call refuses a resolved item (fail-closed). */
+const AppendRefuseSchema = z.object({
+  uid: z.number().int(),
+  reason: z.string(),
+});
+
+/**
+ * A dryRun=true (the default) preview of `append`. Partitions the resolved set
+ * into would-append (genuinely new by content identity) vs already-present
+ * (sha256 already in this dest instance's cumulative append ledger), with ZERO
+ * server mutation (dest opened EXAMINE read-only). When ANY resolved item is
+ * not a positively-verified full capture the WHOLE call would refuse:
+ * `willRefuse: true` + `refuseReasons`, and NO actionable `wouldAppendCount`
+ * is reported -- so the preview a human approves MATCHES what apply does.
+ */
+const WouldAppendSchema = z.object({
+  destFolder: z.string(),
+  sourceModel: z.string(),
+  destModel: z.string(),
+  sourceFolder: z.string(),
+  uidValidity: z.number().int().nullable(),
+  dryRun: z.literal(true),
+  willRefuse: z.boolean().describe(
+    "true when any resolved item is not a positively-verified full capture: " +
+      "the whole call would refuse (append 0) -- see refuseReasons.",
+  ),
+  refuseReasons: z.array(AppendRefuseSchema).describe(
+    "Per-UID reasons the call would refuse (withheld / no-source / truncated " +
+      "/ missing rawSource / uidValidity mismatch). Empty when willRefuse=false.",
+  ),
+  requestedCount: z.number().int().describe("Distinct source UIDs requested"),
+  resolvedCount: z.number().int().describe(
+    "Of those, how many resolved to a rawSource record (any outcome)",
+  ),
+  wouldAppendCount: z.number().int().describe(
+    "Of the resolved full captures, how many are genuinely new (not already " +
+      "landed by content identity). ALWAYS 0 when willRefuse=true.",
+  ),
+  alreadyPresentCount: z.number().int().describe(
+    "Resolved full captures skipped because their sha256 is already in the " +
+      "cumulative append ledger for this (destModel,destFolder).",
+  ),
+  items: z.array(AppendItemSchema).describe(
+    "The would-append set (genuinely new). Empty when willRefuse=true.",
+  ),
+  totalBytes: z.number().int().describe(
+    "Sum of sourceBytes over the would-append items.",
+  ),
+  retrievedAt: z.iso.datetime(),
+});
+
+/**
+ * The result of `append` executed with dryRun=false (the sole mutate path),
+ * AND one entry in the cumulative cross-run idempotency LEDGER. Written under a
+ * UNIQUE per-run key (append-only, never overwriting a prior run), so the
+ * landed-content set for a dest folder is the UNION of `items[].sha256` across
+ * ALL `appended` records for a (destModel, destFolder) -- read back via
+ * `readModelData(destModel, "appended")`. Durable (infinite lifetime) >= the
+ * rawSource 30d window, so ledger expiry can never reopen the duplicate window.
+ */
+const AppendedSchema = z.object({
+  destFolder: z.string(),
+  sourceModel: z.string(),
+  destModel: z.string(),
+  sourceFolder: z.string(),
+  uidValidity: z.number().int().nullable(),
+  requestedCount: z.number().int(),
+  resolvedCount: z.number().int(),
+  appended: z.number().int().describe("How many messages actually landed"),
+  skippedAlreadyPresent: z.number().int().describe(
+    "Resolved full captures skipped as already landed (content identity).",
+  ),
+  strippedFlags: z.array(z.string()).describe(
+    "Distinct non-settable flags (\\Recent/\\*) stripped from the appended " +
+      "messages' initial flag sets, witnessed rather than silently dropped.",
+  ),
+  items: z.array(AppendItemSchema).describe(
+    "One row per appended message, carrying its APPENDUID when the server " +
+      "returned UIDPLUS.",
+  ),
+  discrepancies: z.array(DiscrepancyItemSchema).describe(
+    "Appended messages whose post-APPEND re-FETCH did not confirm the landing " +
+      "(unverifiable: no APPENDUID; or appended-but-not-found). Empty when " +
+      "every append verified.",
+  ),
+  serverResponses: z.array(z.unknown()),
+  appendedSoFar: z.number().int().optional().describe(
+    "Set only on the partial-failure evidence written when an APPEND threw " +
+      "mid-loop: how many had already landed before the throw.",
+  ),
+  error: z.string().optional().describe(
+    "Set only on the partial-failure evidence written when an APPEND threw " +
+      "mid-loop (persisted with appendedSoFar before the rethrow).",
+  ),
+  retrievedAt: z.iso.datetime(),
+});
+
+/** The result/ledger record of an append (dryRun=false). */
+export type Appended = z.infer<typeof AppendedSchema>;
+
 /** One requested folder's existence state in a createFolder preview. */
 const CreateFolderPlanItemSchema = z.object({
   folder: z.string(),
@@ -757,6 +952,15 @@ export interface FetchMessage {
    * `fetchMessage` -- the header-only read path (`sync`) never requests it.
    */
   source?: Uint8Array | string;
+  /**
+   * The message's INTERNALDATE (the server's received-time), returned by
+   * imapflow as a `Date` for an `internalDate: true` fetch. Requested by
+   * `fetchMessage` only when capturing raw source (`persistRaw`), so the
+   * captured message keeps its original received time when it is later
+   * APPENDed into another account. An ABSOLUTE instant, never a local-time
+   * string.
+   */
+  internalDate?: Date | string;
 }
 
 /** Query shape passed to {@link ImapClientLike.fetch} (envelope + headers only). */
@@ -772,6 +976,12 @@ export interface FetchQuery {
    * a SINGLE `fetch` (no separate download/part method).
    */
   source?: boolean;
+  /**
+   * Request the message's INTERNALDATE (received-time). Set by `fetchMessage`
+   * only on the `persistRaw` capture path so the raw-source record preserves
+   * the original received time for a later APPEND.
+   */
+  internalDate?: boolean;
 }
 
 /**
@@ -885,6 +1095,30 @@ export interface ImapClientLike {
    * {@link isAlreadyExistsError} is defense-in-depth for a client that does.
    */
   mailboxCreate(path: string): Promise<{ path: string; created: boolean }>;
+  /**
+   * APPEND one complete RFC822 message into `path` (IMAP APPEND, RFC 3501),
+   * setting its initial `flags` and `internalDate` (received-time). This is the
+   * type's ONE genuine message-CREATING write; `move` relocates existing
+   * messages, this introduces new ones into THIS (destination) account. APPEND
+   * names the mailbox and does not require it to be SELECTed, but `append` holds
+   * a read-write lock on `path` so it can FETCH the new message back to verify.
+   * Returns the server's APPENDUID (RFC 4315 UIDPLUS) when the server provides
+   * it, so the appended message can be verified; both fields are absent when the
+   * server returns no UIDPLUS (then the landing is recorded `unverifiable`).
+   *
+   * @param path The destination mailbox to APPEND into.
+   * @param source The EXACT raw RFC822 bytes to append (never a re-serialized
+   *   parse -- that would reorder headers / break signatures).
+   * @param flags The initial flag set (already stripped of `\Recent`/`\*`).
+   * @param internalDate The received-time to preserve, or undefined to let the
+   *   server stamp "now".
+   */
+  messageAppend(
+    path: string,
+    source: Uint8Array,
+    flags: string[],
+    internalDate: Date | undefined,
+  ): Promise<{ uid?: number; uidValidity?: number }>;
 }
 
 /** Builds a connected-on-demand client for the given config. */
@@ -989,6 +1223,33 @@ export function defaultClientFactory(cfg: GlobalArgs): ImapClientLike {
       return {
         path: typeof info.path === "string" ? info.path : path,
         created: info.created === true,
+      };
+    },
+    messageAppend: async (path, source, flags, internalDate) => {
+      // imapflow: append(path, content, flags?, date?) -> on a UIDPLUS server,
+      // an object { path, uid, uidValidity, seq }; otherwise a falsey/ bare
+      // result with no UID. Pass the EXACT source bytes (a Uint8Array), never a
+      // re-serialized parse. uidValidity is reported as a bigint by some
+      // servers; coerce like mailboxOpen does.
+      const res = await (client as unknown as {
+        append: (
+          p: string,
+          content: Uint8Array,
+          f?: string[],
+          d?: Date,
+        ) => Promise<
+          | { uid?: number; uidValidity?: bigint | number }
+          | false
+          | null
+          | undefined
+        >;
+      }).append(path, source, flags, internalDate);
+      if (!res || typeof res !== "object") return {};
+      return {
+        uid: typeof res.uid === "number" ? res.uid : undefined,
+        uidValidity: res.uidValidity === undefined
+          ? undefined
+          : Number(res.uidValidity),
       };
     },
   };
@@ -1683,6 +1944,90 @@ export const MAX_BODY_BYTES = 1_000_000;
  * the 1-5MB invoice-PDF domain this is comfortable.)
  */
 export const MAX_ATTACHMENT_BYTES = 25_000_000;
+
+/**
+ * Whole-MESSAGE raw-source byte cap for {@link model.methods.fetchMessage}'s
+ * `persistRaw` capture. Its OWN cap, deliberately NOT the 1MB
+ * {@link MAX_BODY_BYTES} body cap: `append` needs the EXACT original RFC822
+ * bytes, so the raw-source capture must preserve messages far larger than a
+ * decoded-body triage window (real mail with invoice PDFs runs multi-MB). 25MB
+ * mirrors {@link MAX_ATTACHMENT_BYTES} -- a common provider ceiling that still
+ * bounds the buffered source against OOM/DoS. A message over the cap is
+ * WITHHELD (witnessed, never truncated: a partial RFC822 body cannot be
+ * APPENDed faithfully), exactly as fetchAttachment withholds an over-cap
+ * attachment.
+ */
+export const MAX_RAW_BYTES = 25_000_000;
+
+/**
+ * Maximum number of distinct UIDs a single {@link model.methods.append} call
+ * may act on. Its OWN low cap (sized like {@link MAX_FETCH_UIDS} = 25, NOT the
+ * 1000-wide {@link MAX_UIDS}) because each UID carries a FULL base64 message
+ * source (~33MB at the {@link MAX_RAW_BYTES} ceiling) resolved into memory and
+ * then transmitted one-APPEND-per-command. Oversized requests are rejected
+ * with a batching hint, never silently chunked.
+ */
+export const MAX_APPEND_UIDS = 25;
+
+/**
+ * Enforce the {@link MAX_APPEND_UIDS} cap on a (de-duplicated) UID set.
+ *
+ * @param uids The de-duplicated UID set about to be appended.
+ * @throws If the set exceeds {@link MAX_APPEND_UIDS}.
+ */
+export function checkAppendUidCap(uids: number[]): void {
+  if (uids.length > MAX_APPEND_UIDS) {
+    throw new Error(
+      `Refusing to append ${uids.length} messages in one call: the cap is ` +
+        `${MAX_APPEND_UIDS} (each UID carries a full base64 message source and ` +
+        `is transmitted one APPEND per command). Batch the UID set into chunks ` +
+        `of at most ${MAX_APPEND_UIDS} and call again per chunk.`,
+    );
+  }
+}
+
+/**
+ * IMAP flags that APPEND must NOT carry in the initial flag set. `\Recent` is
+ * server-assigned (RFC 3501): a client may not set it, and a server rejects or
+ * ignores it. `\*` is the special "any keyword allowed" PERMANENTFLAGS token,
+ * never a real message flag. Matched case-insensitively (flag atoms are
+ * case-insensitive). Unlike addKeywords (custom keywords only), APPEND SETS the
+ * message's initial flags, so ordinary system flags (`\Seen` `\Flagged`
+ * `\Answered` `\Draft` `\Deleted`) ARE in scope and preserved -- only the
+ * non-settable ones are stripped.
+ */
+const NON_APPENDABLE_FLAGS = new Set(["\\recent", "\\*"]);
+
+/**
+ * Strip the flags APPEND cannot set ({@link NON_APPENDABLE_FLAGS}) from a
+ * captured flag set, preserving first-seen order and dropping duplicates. The
+ * dropped flags are returned separately so the caller can witness them in the
+ * evidence rather than silently discarding them.
+ *
+ * @param flags The captured flag set.
+ * @returns `{ settable, stripped }` -- the flags to send on APPEND and the ones
+ *   removed (`\Recent`/`\*`), both de-duplicated.
+ */
+export function stripNonAppendableFlags(
+  flags: string[],
+): { settable: string[]; stripped: string[] } {
+  const settable: string[] = [];
+  const stripped: string[] = [];
+  const seenSettable = new Set<string>();
+  const seenStripped = new Set<string>();
+  for (const f of flags) {
+    if (NON_APPENDABLE_FLAGS.has(f.toLowerCase())) {
+      if (!seenStripped.has(f)) {
+        seenStripped.add(f);
+        stripped.push(f);
+      }
+    } else if (!seenSettable.has(f)) {
+      seenSettable.add(f);
+      settable.push(f);
+    }
+  }
+  return { settable, stripped };
+}
 
 /**
  * Enforce the {@link MAX_FETCH_UIDS} cap on a (de-duplicated) UID set.
@@ -2536,6 +2881,104 @@ function foldersArg(
   return [...new Set(raw)];
 }
 
+/**
+ * Coerce an INTERNALDATE (imapflow `Date`, an ISO string, or absent) to an
+ * ABSOLUTE ISO-8601 instant, or null when absent/unparseable. Never a
+ * local-time string -- so an APPEND preserves the true received instant.
+ *
+ * @param v The INTERNALDATE as a Date, string, or undefined.
+ * @returns The ISO-8601 instant, or null.
+ */
+export function toAbsoluteInstant(v: Date | string | undefined): string | null {
+  if (v === undefined) return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/**
+ * Build one {@link RawSource} record for `fetchMessage`'s persistRaw capture.
+ * Mirrors fetchAttachment's two-layer byte bound against {@link MAX_RAW_BYTES}
+ * (NOT the 1MB body cap), WITNESSING each non-full-capture so `append`'s
+ * positive-full-capture guard can trust a captured record:
+ *   - `source` present and UNDER cap: FULL capture -- base64 + sha256 over the
+ *     EXACT bytes.
+ *   - `source` present but ACTUAL length OVER cap (the no-server-size Layer-2
+ *     path): WITHHELD (a partial RFC822 body cannot be APPENDed faithfully),
+ *     never decoded/stored.
+ *   - `source` undefined and serverSize OVER cap (Layer 1, excluded from the
+ *     raw fetch): WITHHELD (withheld=true + reason, null source/sha256).
+ *   - `source` undefined and serverSize UNDER cap: the UID was requested but
+ *     the server returned no source -- NO-SOURCE witness ({@link
+ *     SOURCE_NOT_RETURNED}).
+ *
+ * @param msg The header fetch result (envelope + flags + size + internalDate).
+ * @param folder The folder the message was captured from.
+ * @param uidValidity The folder's live UIDVALIDITY, or null.
+ * @param source The raw source for this UID, or undefined if withheld/absent.
+ * @returns A rawSource record (never throws; non-captures are witnessed).
+ */
+export async function buildRawSource(
+  msg: FetchMessage,
+  folder: string,
+  uidValidity: number | null,
+  source: Uint8Array | string | undefined,
+): Promise<RawSource> {
+  const serverSize = typeof msg.size === "number" ? msg.size : undefined;
+  const base = {
+    folder,
+    uid: typeof msg.uid === "number" ? msg.uid : 0,
+    uidValidity,
+    messageId: msg.envelope?.messageId ?? null,
+    flags: flagsToArray(msg.flags),
+    internalDate: toAbsoluteInstant(msg.internalDate),
+    sourceBase64: null as string | null,
+    sourceBytes: 0,
+    sha256: null as string | null,
+    withheld: false,
+    withheldReason: null as string | null,
+    truncated: false,
+    error: null as string | null,
+    retrievedAt: new Date().toISOString(),
+  };
+  if (source === undefined) {
+    // OVER-CAP (Layer 1): serverSize over the cap, so the UID was deliberately
+    // excluded from the raw source fetch -- withheld, never buffered.
+    // UNDER-CAP: requested but no source returned -- NO-SOURCE witness.
+    const overCap = serverSize !== undefined && serverSize > MAX_RAW_BYTES;
+    return {
+      ...base,
+      sourceBytes: serverSize ?? 0,
+      withheld: overCap,
+      withheldReason: overCap
+        ? `RFC822.SIZE ${serverSize} exceeds MAX_RAW_BYTES ${MAX_RAW_BYTES}`
+        : null,
+      error: overCap ? null : SOURCE_NOT_RETURNED,
+    };
+  }
+  const bytes = typeof source === "string"
+    ? new TextEncoder().encode(source)
+    : source;
+  const sourceBytes = bytes.byteLength;
+  // LAYER 2: a no-server-size message whose ACTUAL source is over the cap is
+  // WITHHELD, never stored (a partial RFC822 body cannot be APPENDed faithfully).
+  if (sourceBytes > MAX_RAW_BYTES) {
+    return {
+      ...base,
+      sourceBytes,
+      withheld: true,
+      withheldReason:
+        `source bytes ${sourceBytes} exceed MAX_RAW_BYTES ${MAX_RAW_BYTES}`,
+    };
+  }
+  // FULL capture: base64 + sha256 over the EXACT raw bytes.
+  return {
+    ...base,
+    sourceBase64: encodeBase64(bytes),
+    sourceBytes,
+    sha256: await sha256Hex(bytes),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Model definition
 // ---------------------------------------------------------------------------
@@ -2574,7 +3017,17 @@ export const model = {
     "safety core. createFolder ensures a list of mailbox paths exist in ONE " +
     "call (IMAP CREATE), idempotent on ALREADYEXISTS, verified by a " +
     "post-creation re-LIST; it is mailbox-level and needs no UID/" +
-    "uidValidity machinery. copy/expunge/delete remain out of scope.",
+    "uidValidity machinery. append is the ONE message-CREATING write: it IMAP " +
+    "APPENDs a staged raw-RFC822 set (captured by fetchMessage persistRaw as " +
+    "rawSource records on a SOURCE instance, read cross-model) INTO this " +
+    "(destination) account's folder, preserving flags + INTERNALDATE, " +
+    "dryRun-default, idempotent by sha256 CONTENT identity against a " +
+    "cumulative append-only ledger (union across runs), fail-closed on any " +
+    "non-full capture (preview == apply), APPENDUID-verified; COPY-ONLY " +
+    "(never touches the source). fetchMessage gains an opt-in persistRaw " +
+    "capture (its OWN 25MB whole-message cap + own source fetch + " +
+    "withheld/no-source witnesses) that feeds append. expunge/delete remain " +
+    "out of scope.",
   globalArguments: GlobalArgsSchema,
   resources: {
     "folders": {
@@ -2653,6 +3106,41 @@ export const model = {
     "createFolderResult": {
       description: "The result of createFolder executed with dryRun=false",
       schema: CreateFolderResultSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    "rawSource": {
+      description:
+        "One message's EXACT raw RFC822 source by UID (fetchMessage " +
+        "persistRaw): base64 source + sha256 content identity + flags + " +
+        "INTERNALDATE, or a withheld (over MAX_RAW_BYTES) / no-source witness. " +
+        "The faithful-copy input `append` consumes. FINITE lifetime (30d) so " +
+        "third-party source bytes do not persist forever.",
+      schema: RawSourceSchema,
+      // Bounded TTL, same rationale as messageBody/attachment: full raw
+      // third-party message source is sensitive and must age out. The append
+      // ledger (below) is durable >= this window so expiry never reopens the
+      // duplicate window.
+      lifetime: "30d",
+      garbageCollection: 20,
+    },
+    "wouldAppend": {
+      description:
+        "A dryRun=true preview of append (would-append vs already-present by " +
+        "content identity, or a whole-call WILL-REFUSE verdict); NO mutation " +
+        "performed (dest opened EXAMINE read-only).",
+      schema: WouldAppendSchema,
+      lifetime: "infinite",
+      garbageCollection: 20,
+    },
+    "appended": {
+      description:
+        "The result of append executed with dryRun=false AND one entry in the " +
+        "cumulative cross-run idempotency ledger (unique per-run key; the " +
+        "landed-content set is the UNION of items[].sha256 across all appended " +
+        "records for a (destModel,destFolder)). Durable (infinite) >= the " +
+        "rawSource 30d window so ledger expiry never reopens the dup window.",
+      schema: AppendedSchema,
       lifetime: "infinite",
       garbageCollection: 20,
     },
@@ -2844,12 +3332,22 @@ export const model = {
           "If given, must match the folder's live UIDVALIDITY or the call " +
             "refuses with no read (fail-closed stale-selection guard)",
         ),
+        persistRaw: z.boolean().default(false).describe(
+          "When true, ALSO capture each in-scope message's EXACT raw RFC822 " +
+            "source into a rawSource record (the faithful-copy input `append` " +
+            "consumes). Default false -- the decoded messageBody path is " +
+            "unchanged. The capture has its OWN whole-message cap " +
+            "(MAX_RAW_BYTES, 25MB), NOT the 1MB body cap, and does its OWN " +
+            "source fetch, so it captures mail that messageBody withholds; an " +
+            "over-cap or no-source message is WITNESSED, never silently dropped.",
+        ),
       }),
       execute: async (
         args: {
           folder: string;
           uids: number[];
           uidValidity?: number;
+          persistRaw?: boolean;
           _client?: ClientFactory;
           _parse?: MimeParser;
         },
@@ -2858,6 +3356,7 @@ export const model = {
         const folder = args.folder;
         const uids = dedupeUids(args.uids);
         checkFetchUidCap(uids);
+        const persistRaw = args.persistRaw ?? false;
         const cfg = context.globalArgs;
         const client = (args._client ?? defaultClientFactory)(cfg);
         const parse = args._parse ?? defaultParser;
@@ -2889,6 +3388,9 @@ export const model = {
                   flags: true,
                   size: true,
                   headers: SYNC_HEADERS,
+                  // INTERNALDATE only on the raw-capture path, so the default
+                  // (decoded-body) fetch is byte-for-byte unchanged.
+                  internalDate: persistRaw,
                 },
                 { uid: true },
               )
@@ -2975,6 +3477,60 @@ export const model = {
                 record,
               );
               handles.push(handle);
+            }
+
+            // ---- persistRaw: OWN whole-message raw-source capture ----
+            // Deliberately INDEPENDENT of the <1MB messageBody source fetch
+            // above: its OWN size gate against MAX_RAW_BYTES (25MB) and its OWN
+            // source fetch. So every under-cap message is captured in FULL --
+            // including the 1MB..25MB mail messageBody withholds -- closing the
+            // ">1MB silent-drop" gap; an over-cap/no-source message is
+            // witnessed, never silently dropped.
+            if (persistRaw) {
+              // LAYER 1 (reuse FETCH 1 sizes): partition present UIDs by the
+              // server's RFC822.SIZE against MAX_RAW_BYTES. An over-cap message
+              // is NOT put in the raw source fetch (withheld, never buffered).
+              const rawUnderCap: number[] = [];
+              for (const uid of presentUids) {
+                const size = headerByUid.get(uid)?.size;
+                if (!(typeof size === "number" && size > MAX_RAW_BYTES)) {
+                  rawUnderCap.push(uid);
+                }
+              }
+              // OWN FETCH (fan-out): source for the under-cap UIDs only. A
+              // SEPARATE source fetch from the messageBody one (which pulls only
+              // <1MB UIDs) -- persistRaw NEVER rides that partition.
+              const rawSourceByUid = new Map<number, Uint8Array | string>();
+              if (rawUnderCap.length > 0) {
+                for await (
+                  const msg of client.fetch(
+                    rawUnderCap.join(","),
+                    { uid: true, source: true },
+                    { uid: true },
+                  )
+                ) {
+                  if (typeof msg.uid === "number" && msg.source !== undefined) {
+                    rawSourceByUid.set(msg.uid, msg.source);
+                  }
+                }
+              }
+              // Build + persist one rawSource record per present UID, in server
+              // order. A withheld/no-source outcome is witnessed, not dropped.
+              for (const uid of presentUids) {
+                const hmsg = headerByUid.get(uid) as FetchMessage;
+                const rawRecord = await buildRawSource(
+                  hmsg,
+                  folder,
+                  box.uidValidity ?? null,
+                  rawSourceByUid.get(uid),
+                );
+                const rawHandle = await context.writeResource(
+                  "rawSource",
+                  `rawSource:${folderSlug(folder)}:${uid}`,
+                  rawRecord,
+                );
+                handles.push(rawHandle);
+              }
             }
           } finally {
             // Always release the mailbox, even if a fetch threw
@@ -4350,6 +4906,485 @@ export const model = {
             }),
           );
           return { dataHandles: [handle] };
+        } finally {
+          await client.logout();
+        }
+      },
+    },
+    append: {
+      description:
+        "Copy a staged raw-RFC822 message set INTO destFolder of THIS " +
+        "instance's (DESTINATION) account via IMAP APPEND, preserving each " +
+        "message's flags and INTERNALDATE. Cross-account by design: the raw " +
+        "bytes come from rawSource records produced by a SOURCE @shrug/imap " +
+        "instance (sourceModel; capture via fetchMessage persistRaw), NEVER " +
+        "from this connection. dryRun defaults TRUE: resolves the would-append " +
+        "set and previews it (content shas, flags, internaldates, byte totals) " +
+        "with ZERO server mutation (dest opened EXAMINE read-only); " +
+        "dryRun=false is the SOLE mutate path. COPY-ONLY: it never touches the " +
+        "source account. IDENTITY is sha256 CONTENT identity, NOT Message-ID " +
+        "(a null/absent Message-ID is safe): the resolved set is de-duped by " +
+        "sha256 (intra-batch) and any sha256 already landed is SKIPPED, not " +
+        "re-appended, so a re-run is safe. The landed set is the CUMULATIVE " +
+        "UNION of items[].sha256 across ALL prior appended records for " +
+        "(destModel,destFolder), read via readModelData(destModel,'appended'); " +
+        "each run's evidence is written under a UNIQUE per-run key (never " +
+        "overwriting). FAIL-CLOSED: it demands a POSITIVELY-verified full " +
+        "capture for EVERY resolved item (sha256 present AND error unset AND " +
+        "withheld=false AND truncated=false AND source present); ANY " +
+        "withheld/no-source/truncated/missing item refuses the WHOLE call " +
+        "(append 0), and dryRun reports that as an explicit WILL-REFUSE verdict " +
+        "(offending uids + reasons) so the preview MATCHES apply. Also refuses " +
+        "on a sourceUidValidity mismatch and aborts before any append on an " +
+        "expectedShas mismatch. \\Recent and \\* are stripped from the initial " +
+        "flags (server-assigned / non-settable); the stripped flags are " +
+        "witnessed. Verified by the APPENDUID (RFC 4315 UIDPLUS) re-FETCH; a " +
+        "server returning no UIDPLUS records the landing 'unverifiable' " +
+        "honestly. SINGLE-WRITER precondition on destFolder: the ledger detects " +
+        "only THIS instance's own appends (out-of-band/other-instance " +
+        "placement is NOT detected). Its OWN low per-call cap MAX_APPEND_UIDS " +
+        "bounds the full-source payloads (NOT the 1000-wide MAX_UIDS); it " +
+        "selects only the requested UIDs from the rawSource corpus.",
+      arguments: z.object({
+        destFolder: z.string().min(1).describe(
+          "Destination mailbox path in THIS instance's account to APPEND into",
+        ),
+        destModel: z.string().min(1).describe(
+          "Name of THIS (destination) @shrug/imap instance, for the " +
+            "cumulative-ledger self-read (mirrors sourceModel; the execute " +
+            "context carries no self-instance-name)",
+        ),
+        sourceModel: z.string().min(1).describe(
+          "Name of the SOURCE @shrug/imap instance holding the rawSource records",
+        ),
+        sourceFolder: z.string().min(1).describe(
+          "Source folder the rawSource records were captured from (part of the " +
+            "record match)",
+        ),
+        uids: z.array(z.number().int().positive()).describe(
+          "Source UID set to append; de-duplicated and capped at " +
+            "MAX_APPEND_UIDS (NOT MAX_UIDS: each UID carries a full source)",
+        ),
+        sourceUidValidity: z.number().int().positive().optional().describe(
+          "If given, must match the uidValidity on each resolved rawSource " +
+            "record or the WHOLE call refuses with no mutation (stale-selection " +
+            "guard)",
+        ),
+        expectedShas: z.array(z.string()).optional().describe(
+          "Optional fail-closed cross-check: the exact sha256 content-identity " +
+            "set expected. A resolved full-capture set whose shas do not match " +
+            "aborts BEFORE any append",
+        ),
+        dryRun: z.boolean().default(true).describe(
+          "true (default): preview only, zero mutation. false: APPEND (the " +
+            "sole mutate path).",
+        ),
+      }),
+      execute: async (
+        args: {
+          destFolder: string;
+          destModel: string;
+          sourceModel: string;
+          sourceFolder: string;
+          uids: number[];
+          sourceUidValidity?: number;
+          expectedShas?: string[];
+          dryRun?: boolean;
+          _client?: ClientFactory;
+          _readModelData?: (
+            modelName: string,
+            specName?: string,
+          ) => Promise<DataRecord[]>;
+          _runId?: string;
+        },
+        context: ExecuteContext,
+      ): Promise<ExecuteResult> => {
+        const destFolder = args.destFolder;
+        const sourceFolder = args.sourceFolder;
+        const uids = dedupeUids(args.uids);
+        checkAppendUidCap(uids);
+        const dryRun = args.dryRun ?? true;
+        const cfg = context.globalArgs;
+        const client = (args._client ?? defaultClientFactory)(cfg);
+        const readModelData = args._readModelData ?? context.readModelData;
+
+        // ---- RESOLVE: select ONLY the requested rawSource records ----
+        // readModelData eagerly materializes the sourceModel's rawSource
+        // corpus; we SELECT the (sourceFolder, uid) matches into a small Map
+        // and let the rest be dropped (never retaining the whole corpus).
+        // [OOM PRECONDITION] a large backfill MUST keep the LIVE rawSource
+        // corpus small (capture -> append -> expire in small windows): this
+        // select bounds the per-call set at MAX_APPEND_UIDS but cannot shrink
+        // what readModelData loads before the select.
+        const want = new Set(uids);
+        const rawByUid = new Map<number, RawSource>();
+        {
+          const records = await readModelData(args.sourceModel, "rawSource");
+          for (const rec of records) {
+            const a = rec.attributes;
+            if (!a || a.folder !== sourceFolder) continue;
+            if (typeof a.uid !== "number" || !want.has(a.uid)) continue;
+            // Latest wins per uid (records arrive oldest-first).
+            rawByUid.set(a.uid, a as unknown as RawSource);
+          }
+        }
+        const resolvedCount = rawByUid.size;
+
+        // ---- GUARDS: positive full-capture per requested uid (fail-closed) ----
+        const refuseReasons: Array<{ uid: number; reason: string }> = [];
+        const resolved: RawSource[] = [];
+        for (const uid of uids) {
+          const r = rawByUid.get(uid);
+          if (r === undefined) {
+            refuseReasons.push({
+              uid,
+              reason: "no rawSource record for this (sourceFolder, uid)",
+            });
+            continue;
+          }
+          // sourceUidValidity fail-closed stale-selection guard.
+          if (
+            args.sourceUidValidity !== undefined &&
+            r.uidValidity !== args.sourceUidValidity
+          ) {
+            refuseReasons.push({
+              uid,
+              reason: `sourceUidValidity mismatch (requested ` +
+                `${args.sourceUidValidity}, captured ${r.uidValidity})`,
+            });
+            continue;
+          }
+          // POSITIVELY-verified full capture: EVERY condition must hold.
+          const full = typeof r.sha256 === "string" && r.sha256.length > 0 &&
+            (r.error === null || r.error === undefined) &&
+            r.withheld === false && r.truncated === false &&
+            typeof r.sourceBase64 === "string" && r.sourceBase64.length > 0;
+          if (!full) {
+            const why = r.withheld
+              ? `withheld (${r.withheldReason ?? "over cap"})`
+              : r.error
+              ? `no full source (${r.error})`
+              : r.truncated
+              ? "truncated"
+              : "missing sha256/source";
+            refuseReasons.push({ uid, reason: why });
+            continue;
+          }
+          resolved.push(r);
+        }
+
+        // expectedShas cross-check (only when nothing already refuses): the
+        // resolved full-capture set's shas must EQUAL the expected set, else
+        // abort before any append.
+        if (refuseReasons.length === 0 && args.expectedShas !== undefined) {
+          const got = new Set(resolved.map((r) => r.sha256 as string));
+          const exp = new Set(args.expectedShas);
+          const equal = got.size === exp.size &&
+            [...exp].every((s) => got.has(s));
+          if (!equal) {
+            refuseReasons.push({
+              uid: 0,
+              reason: `expectedShas mismatch (expected ${exp.size} shas, ` +
+                `resolved ${got.size})`,
+            });
+          }
+        }
+
+        const willRefuse = refuseReasons.length > 0;
+        const name = `${folderSlug(destFolder)}:${
+          folderSlug(args.sourceModel)
+        }`;
+
+        // dryRun=false whole-call REFUSE: fail-closed, no session, ZERO
+        // mutation, nothing appended (preview == apply: the dryRun below
+        // reports the SAME refusal as a WILL-REFUSE verdict).
+        if (willRefuse && !dryRun) {
+          throw new Error(
+            `Refusing to append: ${refuseReasons.length} item(s) are not a ` +
+              `positively-verified full capture (append 0). ` +
+              refuseReasons.map((r) => `uid ${r.uid}: ${r.reason}`).join("; "),
+          );
+        }
+
+        const toItem = (
+          r: RawSource,
+          appendUid?: number | null,
+        ): Record<string, unknown> => ({
+          uid: r.uid,
+          sha256: r.sha256 as string,
+          messageId: r.messageId,
+          flags: stripNonAppendableFlags(r.flags).settable,
+          internalDate: r.internalDate,
+          sourceBytes: r.sourceBytes,
+          ...(appendUid === undefined ? {} : { appendUid }),
+        });
+
+        await client.connect();
+        try {
+          // dryRun=true whole-call refuse: WILL-REFUSE preview (EXAMINE only).
+          if (willRefuse) {
+            const box = await client.mailboxOpen(destFolder, {
+              readOnly: true,
+            });
+            let uidValidity: number | null = null;
+            try {
+              uidValidity = box.uidValidity ?? null;
+            } finally {
+              await client.mailboxClose();
+            }
+            const handle = await context.writeResource(
+              "wouldAppend",
+              `wouldAppend:${name}`,
+              {
+                destFolder,
+                sourceModel: args.sourceModel,
+                destModel: args.destModel,
+                sourceFolder,
+                uidValidity,
+                dryRun: true,
+                willRefuse: true,
+                refuseReasons,
+                requestedCount: uids.length,
+                resolvedCount,
+                wouldAppendCount: 0,
+                alreadyPresentCount: 0,
+                items: [],
+                totalBytes: 0,
+                retrievedAt: new Date().toISOString(),
+              },
+            );
+            return { dataHandles: [handle] };
+          }
+
+          // ---- CUMULATIVE cross-run landed set (content-identity UNION) ----
+          const landed = new Set<string>();
+          {
+            const prior = await readModelData(args.destModel, "appended");
+            for (const rec of prior) {
+              const a = rec.attributes;
+              if (!a || a.destFolder !== destFolder) continue;
+              const items = Array.isArray(a.items) ? a.items : [];
+              for (const it of items) {
+                const sha = (it as { sha256?: unknown })?.sha256;
+                if (typeof sha === "string") landed.add(sha);
+              }
+            }
+          }
+
+          // ---- PARTITION: intra-batch dedup + skip already-landed ----
+          const seen = new Set<string>();
+          const toAppend: RawSource[] = [];
+          let alreadyPresentCount = 0;
+          for (const r of resolved) {
+            const sha = r.sha256 as string;
+            if (seen.has(sha)) continue; // intra-batch duplicate
+            seen.add(sha);
+            if (landed.has(sha)) {
+              alreadyPresentCount++;
+              continue;
+            }
+            toAppend.push(r);
+          }
+
+          const allStripped = new Set<string>();
+          for (const r of toAppend) {
+            for (const f of stripNonAppendableFlags(r.flags).stripped) {
+              allStripped.add(f);
+            }
+          }
+
+          // ---- dryRun=true: preview, ZERO mutation (dest EXAMINE) ----
+          if (dryRun) {
+            const box = await client.mailboxOpen(destFolder, {
+              readOnly: true,
+            });
+            let uidValidity: number | null = null;
+            try {
+              uidValidity = box.uidValidity ?? null;
+            } finally {
+              await client.mailboxClose();
+            }
+            const items = toAppend.map((r) => toItem(r));
+            const totalBytes = toAppend.reduce((n, r) => n + r.sourceBytes, 0);
+            const handle = await context.writeResource(
+              "wouldAppend",
+              `wouldAppend:${name}`,
+              {
+                destFolder,
+                sourceModel: args.sourceModel,
+                destModel: args.destModel,
+                sourceFolder,
+                uidValidity,
+                dryRun: true,
+                willRefuse: false,
+                refuseReasons: [],
+                requestedCount: uids.length,
+                resolvedCount,
+                wouldAppendCount: toAppend.length,
+                alreadyPresentCount,
+                items,
+                totalBytes,
+                retrievedAt: new Date().toISOString(),
+              },
+            );
+            return { dataHandles: [handle] };
+          }
+
+          // ---- dryRun=false: the SOLE mutate path ----
+          const runId = args._runId ?? new Date().toISOString();
+          const ledgerName = `appended:${name}:${folderSlug(runId)}`;
+
+          // Empty new-set: clean idempotent no-op (mirrors move's 0-case).
+          if (toAppend.length === 0) {
+            const handle = await context.writeResource(
+              "appended",
+              ledgerName,
+              {
+                destFolder,
+                sourceModel: args.sourceModel,
+                destModel: args.destModel,
+                sourceFolder,
+                uidValidity: null,
+                requestedCount: uids.length,
+                resolvedCount,
+                appended: 0,
+                skippedAlreadyPresent: alreadyPresentCount,
+                strippedFlags: [...allStripped],
+                items: [],
+                discrepancies: [],
+                serverResponses: [],
+                retrievedAt: new Date().toISOString(),
+              },
+            );
+            return { dataHandles: [handle] };
+          }
+
+          // Mutate under a read-write LOCK (release, NO IMAP CLOSE -> no
+          // implicit expunge), exactly like move.
+          const lock = await client.getMailboxLock(destFolder, {
+            readOnly: false,
+          });
+          try {
+            const uidValidity = lock.uidValidity ?? null;
+            context.logger.info(
+              "Appending {n} message(s) into {destFolder}",
+              { n: toAppend.length, destFolder },
+            );
+            const serverResponses: unknown[] = [];
+            const appendedItems: Record<string, unknown>[] = [];
+            const appendUidByIndex: Array<number | null> = [];
+            for (let i = 0; i < toAppend.length; i++) {
+              const r = toAppend[i];
+              const { settable } = stripNonAppendableFlags(r.flags);
+              // Decode the EXACT captured bytes -- never a re-serialized parse.
+              const bytes = decodeBase64(r.sourceBase64 as string);
+              const idate = r.internalDate
+                ? new Date(r.internalDate)
+                : undefined;
+              let res: { uid?: number; uidValidity?: number };
+              try {
+                res = await client.messageAppend(
+                  destFolder,
+                  bytes,
+                  settable,
+                  idate,
+                );
+              } catch (err) {
+                // Mid-loop throw: persist appendedSoFar + the items that DID
+                // land (with appendUids) + error BEFORE rethrow, under the
+                // unique per-run ledger key (CORR-4 / append-partial contract).
+                await context.writeResource(
+                  "appended",
+                  ledgerName,
+                  {
+                    destFolder,
+                    sourceModel: args.sourceModel,
+                    destModel: args.destModel,
+                    sourceFolder,
+                    uidValidity,
+                    requestedCount: uids.length,
+                    resolvedCount,
+                    appended: appendedItems.length,
+                    skippedAlreadyPresent: alreadyPresentCount,
+                    strippedFlags: [...allStripped],
+                    items: appendedItems,
+                    discrepancies: [],
+                    serverResponses,
+                    appendedSoFar: appendedItems.length,
+                    error: err instanceof Error ? err.message : String(err),
+                    retrievedAt: new Date().toISOString(),
+                  },
+                );
+                throw err;
+              }
+              serverResponses.push(res);
+              const appendUid = typeof res.uid === "number" ? res.uid : null;
+              appendUidByIndex.push(appendUid);
+              appendedItems.push(toItem(r, appendUid));
+            }
+
+            // VERIFY: FETCH back the APPENDUIDs the server returned; any that
+            // does not come back is a discrepancy. A message with no APPENDUID
+            // (no UIDPLUS) is recorded 'unverifiable' honestly.
+            const discrepancies: Array<{ uid: number; reason: string }> = [];
+            const verifyUids = appendUidByIndex.filter(
+              (u): u is number => typeof u === "number",
+            );
+            const present = new Set<number>();
+            if (verifyUids.length > 0) {
+              for await (
+                const msg of client.fetch(
+                  verifyUids.join(","),
+                  { uid: true },
+                  { uid: true },
+                )
+              ) {
+                if (typeof msg.uid === "number") present.add(msg.uid);
+              }
+            }
+            for (let i = 0; i < toAppend.length; i++) {
+              const appendUid = appendUidByIndex[i];
+              const r = toAppend[i];
+              if (appendUid === null) {
+                discrepancies.push({
+                  uid: r.uid,
+                  reason:
+                    "unverifiable: server returned no APPENDUID (no UIDPLUS)",
+                });
+              } else if (!present.has(appendUid)) {
+                discrepancies.push({
+                  uid: r.uid,
+                  reason:
+                    `appended (appendUid ${appendUid}) but not found on ` +
+                    `re-FETCH`,
+                });
+              }
+            }
+
+            const handle = await context.writeResource(
+              "appended",
+              ledgerName,
+              {
+                destFolder,
+                sourceModel: args.sourceModel,
+                destModel: args.destModel,
+                sourceFolder,
+                uidValidity,
+                requestedCount: uids.length,
+                resolvedCount,
+                appended: appendedItems.length,
+                skippedAlreadyPresent: alreadyPresentCount,
+                strippedFlags: [...allStripped],
+                items: appendedItems,
+                discrepancies,
+                serverResponses,
+                retrievedAt: new Date().toISOString(),
+              },
+            );
+            return { dataHandles: [handle] };
+          } finally {
+            lock.release();
+          }
         } finally {
           await client.logout();
         }

@@ -3,7 +3,7 @@
 Provider-agnostic IMAP inspection and gated-write model for swamp, built on the
 `imapflow` library. It pulls a mailbox's structure, message metadata, and (on
 demand) full message bodies, and -- behind a dry-run gate -- applies keyword,
-move, and folder-creation changes.
+move, folder-creation, and cross-account copy (IMAP APPEND) changes.
 
 It is a real typed primitive, not a shell/CLI wrapper: all IMAP traffic goes
 through imapflow behind a single injectable client seam, so unit tests run
@@ -37,6 +37,15 @@ SELECT), so the server itself refuses mutation through the session.
   drifts). Caveats: stored `html` is UNSANITIZED (no renderer is in scope);
   `messageBody` records have a finite 30-day lifetime; over-cap messages report
   `truncated: true` with null bodies and the server-reported `sourceBytes`.
+  Optional `persistRaw: true` (default false) ALSO captures each in-scope
+  message's EXACT raw RFC822 source into a `rawSource` record -- the faithful
+  input `append` consumes. The capture has its OWN whole-message cap
+  (`MAX_RAW_BYTES` = 25 MiB), NOT the 1 MiB body cap, and does its OWN source
+  fetch, so it captures the 1-25 MiB mail `messageBody` withholds; an over-cap
+  message is WITNESSED (`withheld: true`), a server that returns no source is
+  witnessed (`error: SOURCE_NOT_RETURNED`), never silently dropped. `rawSource`
+  records carry `sha256` (content identity), `flags`, an absolute
+  `internalDate`, and a finite 30-day lifetime; `sourceBase64` is never logged.
 
 ## Write methods (gated)
 
@@ -60,6 +69,55 @@ lock and release (never CLOSE on a read-write box, which would implicit-expunge
 - `createFolder` -- ensure a LIST of mailbox paths exist in one call (imapflow
   `mailboxCreate`), idempotent on `ALREADYEXISTS`, verified by a post-creation
   re-LIST. Mailbox-level, so it needs no UID/uidValidity machinery.
+- `append` -- the ONE message-CREATING write: IMAP APPEND a staged raw-RFC822
+  set INTO `destFolder` of THIS (destination) account, preserving each message's
+  flags and INTERNALDATE. Cross-account by design -- the raw bytes come from
+  `rawSource` records produced by a SOURCE instance (`sourceModel`; captured via
+  `fetchMessage persistRaw`), read cross-model with `readModelData`, NEVER from
+  this connection. COPY-ONLY: it never touches the source account. Key
+  properties:
+  - **Identity is sha256 CONTENT**, not Message-ID (a null/absent Message-ID is
+    safe). The resolved set is de-duped by sha256 intra-batch, and any sha256
+    already landed is SKIPPED (a re-run is safe).
+  - **Cumulative, cross-run ledger.** The landed-content set is the UNION of
+    `items[].sha256` across ALL prior `appended` records for a
+    `(destModel, destFolder)` -- each run writes its evidence under a UNIQUE
+    per-run key (never overwriting). The `appended` ledger is durable (infinite
+    lifetime) >= the `rawSource` 30-day window, so ledger expiry can never
+    reopen the duplicate window. `destModel` names THIS instance for that
+    self-read.
+  - **SINGLE-WRITER precondition on `destFolder`:** the ledger detects only this
+    instance's own appends -- out-of-band / other-instance placement is NOT
+    detected. The migration owns the dest folder, runs serial batches, with no
+    concurrent append.
+  - **Fail-closed on any non-full capture.** It demands a POSITIVELY-verified
+    full capture per item (sha256 present AND error unset AND `withheld=false`
+    AND `truncated=false` AND source present); ANY withheld / no-source /
+    truncated / missing item refuses the WHOLE call (append 0). `dryRun=true`
+    reports that as an explicit WILL-REFUSE verdict (offending uids + reasons)
+    with no actionable `wouldAppendCount`, so the preview a human approves
+    MATCHES what apply does. Also refuses on a `sourceUidValidity` mismatch and
+    aborts before any append on an `expectedShas` mismatch.
+  - **One APPEND per command.** IMAP has no multi-message APPEND, so `append`
+    loops the APPEND (bounded by its OWN low cap `MAX_APPEND_UIDS` = 25, since
+    each UID carries a full source payload, NOT the 1000-wide `MAX_UIDS`); it
+    selects only the requested UIDs from the `rawSource` corpus. `\Recent` and
+    `\*` are stripped from the initial flags (server-assigned / non-settable);
+    stripped flags are witnessed. Verified by the APPENDUID (RFC 4315 UIDPLUS)
+    re-FETCH; a server returning no UIDPLUS records the landing `unverifiable`
+    honestly in `discrepancies[]`. On a mid-loop APPEND throw the record
+    persists `appendedSoFar` + `error` before rethrowing.
+
+  > **Backfill precondition (large migrations):** `readModelData` eagerly
+  > materializes the source instance's whole `rawSource` corpus before `append`
+  > selects the requested UIDs. `MAX_APPEND_UIDS` bounds only the per-call
+  > append set, not what the read loads, so a large backfill MUST keep the LIVE
+  > `rawSource` corpus small -- capture, append, and let the 30-day lifetime
+  > expire each small window before staging the next. Residual duplicate windows
+  > the ledger cannot catch at backfill time (a lost ack, a hard kill before the
+  > ledger write, datastore-sync visibility between serial runs) are mitigated
+  > by the per-run append-only ledger plus a `swamp data datastore sync --pull`
+  > before each run.
 
 ## Example
 
@@ -76,6 +134,15 @@ swamp behavior run @shrug/imap fetchMessage <instance> \
 # Preview a keyword tag write without mutating (dryRun defaults true)
 swamp behavior run @shrug/imap addKeywords <instance> \
   --input folder=INBOX --input uids='[101]' --input keywords='["cat/finance"]'
+
+# Cross-account copy: (1) capture raw source on the SOURCE instance, then
+# (2) preview an APPEND into the DEST instance (dryRun defaults true, zero mutation)
+swamp behavior run @shrug/imap fetchMessage <source-instance> \
+  --input folder=INBOX --input uids='[101, 102]' --input persistRaw=true
+swamp behavior run @shrug/imap append <dest-instance> \
+  --input destFolder=Archive --input destModel=<dest-instance> \
+  --input sourceModel=<source-instance> --input sourceFolder=INBOX \
+  --input uids='[101, 102]'
 ```
 
 ## Configuration

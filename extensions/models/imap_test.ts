@@ -14,6 +14,7 @@ import {
   type AttachmentExtractor,
   attachmentSlug,
   buildMessageBody,
+  buildRawSource,
   checkFetchUidCap,
   checkUidValidity,
   type ClientFactory,
@@ -32,10 +33,12 @@ import {
   type MailboxLock,
   type MailboxOpenResult,
   type MailboxStatus,
+  MAX_APPEND_UIDS,
   MAX_ATTACHMENT_BYTES,
   MAX_BODY_BYTES,
   MAX_FETCH_UIDS,
   MAX_FOLDERS,
+  MAX_RAW_BYTES,
   MAX_UIDS,
   type Message,
   type MimeParser,
@@ -48,8 +51,10 @@ import {
   SOURCE_NOT_RETURNED,
   sourceByteLength,
   type StatusQuery,
+  stripNonAppendableFlags,
   SYNC_HEADERS,
   type TagPlanItem,
+  toAbsoluteInstant,
   toTagPlanItems,
   truncateUtf8ToBytes,
   validateFolderPath,
@@ -191,6 +196,9 @@ class ScriptedClient implements ImapClientLike {
     );
   }
   mailboxCreate(): Promise<{ path: string; created: boolean }> {
+    throw new Error("ScriptedClient (read-only fixture) has no write support");
+  }
+  messageAppend(): Promise<{ uid?: number; uidValidity?: number }> {
     throw new Error("ScriptedClient (read-only fixture) has no write support");
   }
 }
@@ -482,10 +490,11 @@ Deno.test("defaultClientFactory refuses secure=false without allowInsecure", () 
   assertThrows(() => defaultClientFactory(base), Error, "secure=false");
 });
 
-Deno.test("model exposes the P1 read methods plus the P3 gated-write methods, applyTagPlan, and createFolder, and nothing beyond that scope", () => {
+Deno.test("model exposes the P1 read methods plus the P3 gated-write methods, applyTagPlan, createFolder, and append, and nothing beyond that scope", () => {
   const names = Object.keys(model.methods).sort();
   assertEquals(names, [
     "addKeywords",
+    "append",
     "applyTagPlan",
     "createFolder",
     "fetchAttachment",
@@ -495,8 +504,9 @@ Deno.test("model exposes the P1 read methods plus the P3 gated-write methods, ap
     "removeKeywords",
     "sync",
   ]);
-  // copy/expunge/delete are explicitly out of scope for this phase.
-  for (const outOfScope of ["copy", "expunge", "delete"]) {
+  // expunge/delete are explicitly out of scope (append is copy-only; copy is
+  // its cross-account realization, so no separate "copy" method exists).
+  for (const outOfScope of ["expunge", "delete"]) {
     assertEquals(Object.keys(model.methods).includes(outOfScope), false);
   }
 });
@@ -508,6 +518,7 @@ Deno.test("every write method defaults dryRun to true in its zod schema", () => 
       "removeKeywords",
       "move",
       "createFolder",
+      "append",
     ] as const
   ) {
     const schema = model.methods[name].arguments as z.ZodObject<
@@ -800,6 +811,11 @@ class ScriptedWriteClient implements ImapClientLike {
     throw new Error(
       "ScriptedWriteClient (message-write fixture) has no folder-creation " +
         "support",
+    );
+  }
+  messageAppend(): Promise<{ uid?: number; uidValidity?: number }> {
+    throw new Error(
+      "ScriptedWriteClient (message-write fixture) has no append support",
     );
   }
 }
@@ -2409,6 +2425,11 @@ class ScriptedFolderClient implements ImapClientLike {
       "ScriptedFolderClient (folder fixture) has no message-write support",
     );
   }
+  messageAppend(): Promise<{ uid?: number; uidValidity?: number }> {
+    throw new Error(
+      "ScriptedFolderClient (folder fixture) has no message-write support",
+    );
+  }
   mailboxCreate(path: string): Promise<{ path: string; created: boolean }> {
     // Record the RAW path createFolder called with (what the method sends).
     this.mailboxCreateCalls.push(path);
@@ -2959,6 +2980,8 @@ interface FetchFixtureMessage {
   envelope?: FetchMessage["envelope"];
   headers?: string;
   source?: string | Uint8Array;
+  /** The server's INTERNALDATE, yielded only on a persistRaw header fetch. */
+  internalDate?: Date | string;
 }
 
 /**
@@ -3030,13 +3053,15 @@ class ScriptedFetchClient implements ImapClientLike {
         // Source fetch: ONLY uid + source (never the header fields).
         yield await Promise.resolve({ uid: m.uid, source: m.source });
       } else {
-        // Header/size fetch: everything EXCEPT source.
+        // Header/size fetch: everything EXCEPT source. INTERNALDATE only when
+        // the persistRaw path requested it (mirrors the real adapter).
         yield await Promise.resolve({
           uid: m.uid,
           flags: m.flags,
           size: m.size,
           envelope: m.envelope,
           headers: m.headers,
+          ...(query.internalDate ? { internalDate: m.internalDate } : {}),
         });
       }
     }
@@ -3069,6 +3094,9 @@ class ScriptedFetchClient implements ImapClientLike {
   }
   mailboxCreate(): Promise<{ path: string; created: boolean }> {
     throw new Error("fetchMessage fixture has no write support");
+  }
+  messageAppend(): Promise<{ uid?: number; uidValidity?: number }> {
+    throw new Error("fetchMessage fixture has no append support");
   }
 }
 
@@ -4194,4 +4222,1019 @@ Deno.test("fetchAttachment witnesses an under-cap UID whose source the server di
   assertEquals(d.sourceBytes, 1000);
   // The source fetch WAS attempted (under cap) but returned nothing.
   assertEquals(sourceFetchCall(fake)?.range, "505");
+});
+
+// ---------------------------------------------------------------------------
+// persistRaw capture (fetchMessage) + stripNonAppendableFlags / toAbsoluteInstant
+// Every fixture is depersonalized (example.com, synthetic bytes).
+// ---------------------------------------------------------------------------
+
+Deno.test("stripNonAppendableFlags removes \\Recent and \\* (case-insensitive), keeps the rest, de-dupes", () => {
+  const { settable, stripped } = stripNonAppendableFlags([
+    "\\Seen",
+    "\\recent", // lower-case \Recent -> stripped (atoms are case-insensitive)
+    "\\*",
+    "\\Flagged",
+    "\\Seen", // duplicate -> dropped from settable
+    "cat/finance",
+  ]);
+  assertEquals(settable, ["\\Seen", "\\Flagged", "cat/finance"]);
+  assertEquals(stripped, ["\\recent", "\\*"]);
+});
+
+Deno.test("toAbsoluteInstant coerces Date/ISO string/absent to an absolute instant or null", () => {
+  assertEquals(
+    toAbsoluteInstant(new Date("2026-02-03T04:05:06.000Z")),
+    "2026-02-03T04:05:06.000Z",
+  );
+  assertEquals(
+    toAbsoluteInstant("2026-02-03T04:05:06.000Z"),
+    "2026-02-03T04:05:06.000Z",
+  );
+  assertEquals(toAbsoluteInstant(undefined), null);
+  assertEquals(toAbsoluteInstant("not-a-date"), null);
+});
+
+Deno.test("buildRawSource: FULL capture of an under-cap message (base64 + sha256 + internalDate)", async () => {
+  const src = "From: a@example.com\r\nMessage-ID: <x@example.com>\r\n\r\nhi";
+  const bytes = new TextEncoder().encode(src);
+  const rec = await buildRawSource(
+    {
+      uid: 42,
+      flags: new Set(["\\Seen"]),
+      size: bytes.length,
+      envelope: { messageId: "<x@example.com>" },
+      internalDate: new Date("2026-02-03T04:05:06.000Z"),
+    },
+    "INBOX",
+    555,
+    src,
+  );
+  assertEquals(rec.uid, 42);
+  assertEquals(rec.withheld, false);
+  assertEquals(rec.truncated, false);
+  assertEquals(rec.error, null);
+  assertEquals(rec.sourceBytes, bytes.length);
+  assertEquals(rec.internalDate, "2026-02-03T04:05:06.000Z");
+  assertEquals(rec.sha256, await sha256Hex(bytes));
+  assertEquals(decodeBase64(rec.sourceBase64 as string), bytes);
+});
+
+Deno.test("buildRawSource: OVER-cap (no source, serverSize over MAX_RAW_BYTES) -> withheld witness", async () => {
+  const rec = await buildRawSource(
+    { uid: 7, size: MAX_RAW_BYTES + 1, envelope: {} },
+    "INBOX",
+    555,
+    undefined,
+  );
+  assertEquals(rec.withheld, true);
+  assertEquals(rec.sourceBase64, null);
+  assertEquals(rec.sha256, null);
+  assertEquals(rec.error, null);
+  assertEquals(rec.truncated, false);
+  assertEquals(rec.sourceBytes, MAX_RAW_BYTES + 1);
+});
+
+Deno.test("buildRawSource: NO-SOURCE (under cap, server returned none) -> SOURCE_NOT_RETURNED witness", async () => {
+  const rec = await buildRawSource(
+    { uid: 8, size: 500, envelope: {} },
+    "INBOX",
+    555,
+    undefined,
+  );
+  assertEquals(rec.withheld, false);
+  assertEquals(rec.error, SOURCE_NOT_RETURNED);
+  assertEquals(rec.sourceBase64, null);
+  assertEquals(rec.sha256, null);
+  assertEquals(rec.truncated, false);
+  assertEquals(rec.sourceBytes, 500);
+});
+
+Deno.test("buildRawSource: a >MAX_RAW_BYTES ACTUAL source (no server size, Layer 2) is WITHHELD not stored", async () => {
+  const big = "y".repeat(MAX_RAW_BYTES + 10);
+  const rec = await buildRawSource(
+    { uid: 9, envelope: {} }, // no size -> Layer 2 decides on actual bytes
+    "INBOX",
+    555,
+    big,
+  );
+  assertEquals(rec.withheld, true);
+  assertEquals(rec.sourceBase64, null);
+  assertEquals(rec.sourceBytes, MAX_RAW_BYTES + 10);
+});
+
+Deno.test("fetchMessage persistRaw: captures FULL source of a >1MB message messageBody WITHHOLDS (closes the >1MB gap), with INTERNALDATE", async () => {
+  // 1.5MB: OVER the 1MB messageBody cap (withheld there) but UNDER the 25MB
+  // raw cap -> rawSource captures it in FULL. This is the cycle-1 CRITICAL fix.
+  const bigBytes = 1_500_000;
+  const bigSrc = "z".repeat(bigBytes);
+  const fake = new ScriptedFetchClient({
+    INBOX: [
+      {
+        uid: 901,
+        flags: new Set(["\\Seen"]),
+        size: bigBytes,
+        envelope: { messageId: "<big-901@example.com>" },
+        internalDate: new Date("2026-03-04T05:06:07.000Z"),
+        source: bigSrc,
+      },
+    ],
+  });
+  const factory: ClientFactory = () => fake;
+  const { context, writes } = makeContext();
+  await model.methods.fetchMessage.execute(
+    { folder: "INBOX", uids: [901], persistRaw: true, _client: factory },
+    context,
+  );
+  const body = writes.find((w) => w.spec === "messageBody");
+  const raw = writes.find((w) => w.spec === "rawSource");
+  // messageBody WITHHOLDS the over-1MB body...
+  assertEquals(body?.data.truncated, true);
+  assertEquals(body?.data.text, null);
+  // ...but rawSource captures the FULL bytes.
+  assertEquals(raw?.name, "rawSource:INBOX:901");
+  assertEquals(raw?.data.withheld, false);
+  assertEquals(raw?.data.truncated, false);
+  assertEquals(raw?.data.error, null);
+  assertEquals(raw?.data.sourceBytes, bigBytes);
+  assertEquals(raw?.data.internalDate, "2026-03-04T05:06:07.000Z");
+  assertEquals(
+    decodeBase64(raw?.data.sourceBase64 as string),
+    new TextEncoder().encode(bigSrc),
+  );
+  assertEquals(
+    raw?.data.sha256,
+    await sha256Hex(new TextEncoder().encode(bigSrc)),
+  );
+  // EXAMINE only -- persistRaw never opens read-write.
+  assertEquals(fake.openedReadOnly, [true]);
+  assertEquals(fake.lockCalls, 0);
+});
+
+Deno.test("fetchMessage persistRaw is DEFAULT OFF: no rawSource record is written", async () => {
+  const src = "From: a@example.com\r\nMessage-ID: <s@example.com>\r\n\r\nhi";
+  const fake = new ScriptedFetchClient({
+    INBOX: [
+      {
+        uid: 902,
+        flags: new Set(["\\Seen"]),
+        size: src.length,
+        envelope: { messageId: "<s@example.com>" },
+        source: src,
+      },
+    ],
+  });
+  const factory: ClientFactory = () => fake;
+  const { context, writes } = makeContext();
+  await model.methods.fetchMessage.execute(
+    { folder: "INBOX", uids: [902], _client: factory },
+    context,
+  );
+  assertEquals(writes.some((w) => w.spec === "rawSource"), false);
+  assertEquals(writes.some((w) => w.spec === "messageBody"), true);
+});
+
+// ---------------------------------------------------------------------------
+// append (cross-account IMAP APPEND) -- method tests through the injected
+// seams. Every fixture is depersonalized: synthetic UIDs, example.com, no
+// network, no live mail, no real vendor/addressee data.
+// ---------------------------------------------------------------------------
+
+/**
+ * A synthetic append-capable client. Records every APPEND, hands back a
+ * synthetic APPENDUID (or none, modelling a server with no UIDPLUS), and serves
+ * the landed UIDs back on the verify re-FETCH. Read-write is reached only
+ * through getMailboxLock (release never expunges); dryRun opens EXAMINE.
+ */
+class AppendClient implements ImapClientLike {
+  appends: Array<
+    { path: string; source: Uint8Array; flags: string[]; idate?: Date }
+  > = [];
+  openedReadOnly: boolean[] = [];
+  closedCount = 0;
+  lockReleases = 0;
+  loggedOut = false;
+  private landed = new Set<number>();
+  private nextUid: number;
+
+  constructor(
+    private readonly opts: {
+      uidValidity?: number | null;
+      // null -> server returns NO UIDPLUS (messageAppend resolves {}).
+      appendUidStart?: number | null;
+      throwOnAppendIndex?: number;
+      dropFromVerify?: Set<number>;
+    } = {},
+  ) {
+    this.nextUid = typeof opts.appendUidStart === "number"
+      ? opts.appendUidStart
+      : 2000;
+  }
+
+  private uv(): number | undefined {
+    return this.opts.uidValidity === null
+      ? undefined
+      : (this.opts.uidValidity ?? 555);
+  }
+
+  connect(): Promise<void> {
+    return Promise.resolve();
+  }
+  list(): Promise<ListEntry[]> {
+    return Promise.resolve([]);
+  }
+  status(_p: string, _q: StatusQuery): Promise<MailboxStatus> {
+    return Promise.resolve({});
+  }
+  mailboxOpen(
+    _path: string,
+    opts: { readOnly: boolean },
+  ): Promise<MailboxOpenResult> {
+    this.openedReadOnly.push(opts.readOnly);
+    return Promise.resolve({ exists: 0, uidValidity: this.uv() });
+  }
+  async *fetch(range: string, _query: FetchQuery): AsyncIterable<FetchMessage> {
+    const requested = new Set(range.split(",").map((s) => Number(s)));
+    for (const uid of this.landed) {
+      if (requested.has(uid) && !this.opts.dropFromVerify?.has(uid)) {
+        yield await Promise.resolve({ uid });
+      }
+    }
+  }
+  mailboxClose(): Promise<void> {
+    this.closedCount++;
+    return Promise.resolve();
+  }
+  getMailboxLock(
+    _path: string,
+    opts: { readOnly: boolean },
+  ): Promise<MailboxLock> {
+    this.openedReadOnly.push(opts.readOnly);
+    return Promise.resolve({
+      exists: 0,
+      uidValidity: this.uv(),
+      release: () => {
+        this.lockReleases++;
+      },
+    });
+  }
+  logout(): Promise<void> {
+    this.loggedOut = true;
+    return Promise.resolve();
+  }
+  messageFlagsAdd(): Promise<unknown> {
+    throw new Error("append fixture: no flag write");
+  }
+  messageFlagsRemove(): Promise<unknown> {
+    throw new Error("append fixture: no flag write");
+  }
+  messageMove(): Promise<unknown> {
+    throw new Error("append fixture: no move");
+  }
+  mailboxCreate(): Promise<{ path: string; created: boolean }> {
+    throw new Error("append fixture: no create");
+  }
+  messageAppend(
+    path: string,
+    source: Uint8Array,
+    flags: string[],
+    internalDate: Date | undefined,
+  ): Promise<{ uid?: number; uidValidity?: number }> {
+    const idx = this.appends.length;
+    this.appends.push({ path, source, flags, idate: internalDate });
+    if (this.opts.throwOnAppendIndex === idx) {
+      return Promise.reject(new Error("synthetic append failure"));
+    }
+    if (this.opts.appendUidStart === null) return Promise.resolve({}); // no UIDPLUS
+    const uid = this.nextUid++;
+    this.landed.add(uid);
+    return Promise.resolve({ uid, uidValidity: this.uv() });
+  }
+}
+
+/** Build one synthetic rawSource DataRecord (the shape readModelData returns). */
+function rawRec(o: {
+  uid: number;
+  folder?: string;
+  sha256?: string | null;
+  sourceText?: string | null;
+  withheld?: boolean;
+  truncated?: boolean;
+  error?: string | null;
+  uidValidity?: number | null;
+  messageId?: string | null;
+  flags?: string[];
+  internalDate?: string | null;
+}): DataRecord {
+  const folder = o.folder ?? "Source";
+  const hasSource = typeof o.sourceText === "string";
+  const bytes = hasSource
+    ? new TextEncoder().encode(o.sourceText as string)
+    : new Uint8Array(0);
+  return {
+    name: `rawSource:${folder}:${o.uid}`,
+    specName: "rawSource",
+    attributes: {
+      folder,
+      uid: o.uid,
+      uidValidity: o.uidValidity === undefined ? 555 : o.uidValidity,
+      messageId: o.messageId === undefined
+        ? `<m-${o.uid}@example.com>`
+        : o.messageId,
+      flags: o.flags ?? ["\\Seen"],
+      internalDate: o.internalDate === undefined
+        ? "2026-01-02T03:04:05.000Z"
+        : o.internalDate,
+      sourceBase64: hasSource ? encodeBase64(bytes) : null,
+      sourceBytes: hasSource ? bytes.length : 0,
+      sha256: o.sha256 === undefined ? `sha-${o.uid}` : o.sha256,
+      withheld: o.withheld ?? false,
+      withheldReason: o.withheld ? "over cap" : null,
+      truncated: o.truncated ?? false,
+      error: o.error ?? null,
+      retrievedAt: "2026-01-02T03:04:05.000Z",
+    },
+  };
+}
+
+/** Build one prior `appended` ledger DataRecord carrying the given shas. */
+function priorAppendedRec(
+  key: string,
+  destFolder: string,
+  shas: string[],
+): DataRecord {
+  return {
+    name: key,
+    specName: "appended",
+    attributes: { destFolder, items: shas.map((s) => ({ sha256: s })) },
+  };
+}
+
+/**
+ * An injectable readModelData seam: serves `rawSource` for the source model and
+ * `appended` for the dest model, recording every (model, spec) it was asked for
+ * so a test can prove the self-read was wired with the right model name.
+ */
+function injectReads(raw: DataRecord[], prior: DataRecord[]) {
+  const calls: Array<{ model: string; spec?: string }> = [];
+  const fn = (model: string, spec?: string): Promise<DataRecord[]> => {
+    calls.push({ model, spec });
+    if (spec === "rawSource") return Promise.resolve(raw);
+    if (spec === "appended") return Promise.resolve(prior);
+    return Promise.resolve([]);
+  };
+  return { fn, calls };
+}
+
+Deno.test("append (dryRun default) previews would-append vs already-present, ZERO mutation (dest EXAMINE)", async () => {
+  const fake = new AppendClient();
+  const { context, writes } = makeContext();
+  const { fn, calls } = injectReads(
+    [
+      rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+      rawRec({ uid: 102, sha256: "sha-B", sourceText: "raw-B" }),
+    ],
+    [priorAppendedRec("appended:Dest:src:r1", "Dest", ["sha-A"])],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101, 102],
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "wouldAppend");
+  assertEquals(w?.data.dryRun, true);
+  assertEquals(w?.data.willRefuse, false);
+  assertEquals(w?.data.requestedCount, 2);
+  assertEquals(w?.data.resolvedCount, 2);
+  assertEquals(w?.data.alreadyPresentCount, 1); // sha-A already landed
+  assertEquals(w?.data.wouldAppendCount, 1); // only sha-B is new
+  const items = w?.data.items as Array<Record<string, unknown>>;
+  assertEquals(items.length, 1);
+  assertEquals(items[0].sha256, "sha-B");
+  // ZERO mutation: dest opened read-only, never appended, never locked.
+  assertEquals(fake.appends.length, 0);
+  assertEquals(fake.openedReadOnly, [true]);
+  assertEquals(fake.lockReleases, 0);
+  // Self-read was wired with the DEST model name for the ledger.
+  assertEquals(
+    calls.some((c) => c.model === "dest-inst" && c.spec === "appended"),
+    true,
+  );
+  assertEquals(
+    calls.some((c) => c.model === "src-inst" && c.spec === "rawSource"),
+    true,
+  );
+});
+
+Deno.test("append (HIGH) cross-run dedup reads the CUMULATIVE UNION of prior appended records, not latest-only", async () => {
+  const fake = new AppendClient();
+  const { context, writes } = makeContext();
+  // Two DISTINCT prior records: sha-A in the FIRST, sha-B in the SECOND. A
+  // latest-only read would miss sha-A and re-append uid 101. The union read
+  // skips BOTH -> appended 0.
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+      rawRec({ uid: 102, sha256: "sha-B", sourceText: "raw-B" }),
+    ],
+    [
+      priorAppendedRec("appended:Dest:src:r1", "Dest", ["sha-A"]),
+      priorAppendedRec("appended:Dest:src:r2", "Dest", ["sha-B"]),
+    ],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101, 102],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+      _runId: "run-x",
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.name, "appended:Dest:src-inst:run-x");
+  assertEquals(w?.data.appended, 0); // UNION caught both -> nothing re-appended
+  assertEquals(w?.data.skippedAlreadyPresent, 2);
+  assertEquals(fake.appends.length, 0); // proves the union read (not latest-only)
+});
+
+Deno.test("append (dryRun=false) appends only the NEW messages, preserves flags/internaldate, verifies by APPENDUID", async () => {
+  const fake = new AppendClient({ appendUidStart: 3000 });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({
+        uid: 101,
+        sha256: "sha-A",
+        sourceText: "raw-A",
+        flags: ["\\Seen", "\\Recent", "\\Flagged"],
+        internalDate: "2026-05-06T07:08:09.000Z",
+      }),
+      rawRec({ uid: 102, sha256: "sha-B", sourceText: "raw-B" }),
+    ],
+    [priorAppendedRec("appended:Dest:src:r1", "Dest", ["sha-A"])], // sha-A present
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101, 102],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+      _runId: "run-y",
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.data.appended, 1); // only sha-B is new
+  assertEquals(w?.data.skippedAlreadyPresent, 1);
+  assertEquals(w?.data.discrepancies, []); // APPENDUID verified
+  const items = w?.data.items as Array<Record<string, unknown>>;
+  assertEquals(items.length, 1);
+  assertEquals(items[0].uid, 102);
+  assertEquals(items[0].appendUid, 3000);
+  // Exactly ONE APPEND, with the EXACT bytes; \Recent was NOT sent.
+  assertEquals(fake.appends.length, 1);
+  assertEquals(new TextDecoder().decode(fake.appends[0].source), "raw-B");
+  assertEquals(fake.appends[0].flags, ["\\Seen"]); // default rawRec flags, minus \Recent
+  // Read-write via lock only; released; NO mailboxClose (no implicit expunge).
+  assertEquals(fake.openedReadOnly, [false]);
+  assertEquals(fake.lockReleases, 1);
+  assertEquals(fake.closedCount, 0);
+});
+
+Deno.test("append preserves INTERNALDATE and strips \\Recent from the initial flags (witnessed)", async () => {
+  const fake = new AppendClient({ appendUidStart: 4000 });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({
+        uid: 201,
+        sha256: "sha-C",
+        sourceText: "raw-C",
+        flags: ["\\Seen", "\\Recent", "\\*", "cat/finance"],
+        internalDate: "2026-07-08T09:10:11.000Z",
+      }),
+    ],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [201],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(fake.appends[0].flags, ["\\Seen", "cat/finance"]);
+  assertEquals(
+    fake.appends[0].idate?.toISOString(),
+    "2026-07-08T09:10:11.000Z",
+  );
+  const stripped = w?.data.strippedFlags as string[];
+  assertEquals(stripped.includes("\\Recent"), true);
+  assertEquals(stripped.includes("\\*"), true);
+  const items = w?.data.items as Array<Record<string, unknown>>;
+  assertEquals(items[0].flags, ["\\Seen", "cat/finance"]);
+});
+
+Deno.test("append de-dupes the resolved set by sha256 INTRA-batch (two UIDs, same content -> one append)", async () => {
+  const fake = new AppendClient({ appendUidStart: 5000 });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 301, sha256: "dup", sourceText: "same" }),
+      rawRec({ uid: 302, sha256: "dup", sourceText: "same" }),
+    ],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [301, 302],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.data.appended, 1);
+  assertEquals(fake.appends.length, 1);
+});
+
+Deno.test("append is safe with a NULL Message-ID (identity is sha256 content, not Message-ID)", async () => {
+  const fake = new AppendClient({ appendUidStart: 6000 });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({
+      uid: 401,
+      sha256: "sha-N",
+      sourceText: "raw-N",
+      messageId: null,
+    })],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [401],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.data.appended, 1);
+  const items = w?.data.items as Array<Record<string, unknown>>;
+  assertEquals(items[0].messageId, null);
+});
+
+Deno.test("append (MEDIUM positive-capture) a NO-SOURCE rawSource refuses the WHOLE call (dryRun throws ZERO)", async () => {
+  const fake = new AppendClient();
+  const { context } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+      // uid 102: under cap but server returned no source -> not a full capture.
+      rawRec({
+        uid: 102,
+        sha256: null,
+        sourceText: null,
+        error: SOURCE_NOT_RETURNED,
+      }),
+    ],
+    [],
+  );
+  await assertRejects(
+    () =>
+      model.methods.append.execute(
+        {
+          destFolder: "Dest",
+          destModel: "dest-inst",
+          sourceModel: "src-inst",
+          sourceFolder: "Source",
+          uids: [101, 102],
+          dryRun: false,
+          _client: () => fake,
+          _readModelData: fn,
+        },
+        context,
+      ),
+    Error,
+    "Refusing to append",
+  );
+  assertEquals(fake.appends.length, 0); // ZERO landed
+});
+
+Deno.test("append (MEDIUM positive-capture) an OVER-cap withheld rawSource refuses the WHOLE call", async () => {
+  const fake = new AppendClient();
+  const { context } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+      rawRec({ uid: 102, sha256: null, sourceText: null, withheld: true }),
+    ],
+    [],
+  );
+  await assertRejects(
+    () =>
+      model.methods.append.execute(
+        {
+          destFolder: "Dest",
+          destModel: "dest-inst",
+          sourceModel: "src-inst",
+          sourceFolder: "Source",
+          uids: [101, 102],
+          dryRun: false,
+          _client: () => fake,
+          _readModelData: fn,
+        },
+        context,
+      ),
+    Error,
+    "Refusing to append",
+  );
+  assertEquals(fake.appends.length, 0);
+});
+
+Deno.test("append (MEDIUM dryRun==apply) the dryRun WILL-REFUSE preview MATCHES the dryRun=false refusal", async () => {
+  const raw = [
+    rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+    rawRec({ uid: 102, sha256: null, sourceText: null, withheld: true }),
+  ];
+  // dryRun=true: writes a WILL-REFUSE verdict, ZERO mutation, no wouldAppendCount.
+  {
+    const fake = new AppendClient();
+    const { context, writes } = makeContext();
+    const { fn } = injectReads(raw, []);
+    await model.methods.append.execute(
+      {
+        destFolder: "Dest",
+        destModel: "dest-inst",
+        sourceModel: "src-inst",
+        sourceFolder: "Source",
+        uids: [101, 102],
+        _client: () => fake,
+        _readModelData: fn,
+      },
+      context,
+    );
+    const w = writes.find((x) => x.spec === "wouldAppend");
+    assertEquals(w?.data.willRefuse, true);
+    assertEquals(w?.data.wouldAppendCount, 0);
+    assertEquals((w?.data.items as unknown[]).length, 0);
+    const reasons = w?.data.refuseReasons as Array<Record<string, unknown>>;
+    assertEquals(reasons.length, 1);
+    assertEquals(reasons[0].uid, 102);
+    assertEquals(fake.appends.length, 0);
+  }
+  // dryRun=false: the SAME inputs throw, ZERO mutation -> preview == apply.
+  {
+    const fake = new AppendClient();
+    const { context } = makeContext();
+    const { fn } = injectReads(raw, []);
+    await assertRejects(
+      () =>
+        model.methods.append.execute(
+          {
+            destFolder: "Dest",
+            destModel: "dest-inst",
+            sourceModel: "src-inst",
+            sourceFolder: "Source",
+            uids: [101, 102],
+            dryRun: false,
+            _client: () => fake,
+            _readModelData: fn,
+          },
+          context,
+        ),
+      Error,
+      "Refusing to append",
+    );
+    assertEquals(fake.appends.length, 0);
+  }
+});
+
+Deno.test("append (MEDIUM batch-cap) rejects a UID set over MAX_APPEND_UIDS", async () => {
+  const fake = new AppendClient();
+  const { context } = makeContext();
+  const { fn } = injectReads([], []);
+  const tooMany = Array.from({ length: MAX_APPEND_UIDS + 1 }, (_, i) => i + 1);
+  await assertRejects(
+    () =>
+      model.methods.append.execute(
+        {
+          destFolder: "Dest",
+          destModel: "dest-inst",
+          sourceModel: "src-inst",
+          sourceFolder: "Source",
+          uids: tooMany,
+          _client: () => fake,
+          _readModelData: fn,
+        },
+        context,
+      ),
+    Error,
+    `cap is ${MAX_APPEND_UIDS}`,
+  );
+});
+
+Deno.test("append RESOLVE selects ONLY the requested (sourceFolder, uids), ignoring other records", async () => {
+  const fake = new AppendClient();
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 1, sha256: "s1", sourceText: "a" }),
+      rawRec({ uid: 2, sha256: "s2", sourceText: "b" }),
+      rawRec({ uid: 3, sha256: "s3", sourceText: "c" }), // not requested
+      rawRec({ uid: 2, folder: "OtherFolder", sha256: "sx", sourceText: "x" }), // wrong folder
+    ],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [1, 2],
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "wouldAppend");
+  assertEquals(w?.data.resolvedCount, 2); // only uids 1,2 in Source selected
+  assertEquals(w?.data.wouldAppendCount, 2);
+});
+
+Deno.test("append fails CLOSED on a sourceUidValidity mismatch (no mutation)", async () => {
+  const fake = new AppendClient();
+  const { context } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({
+      uid: 101,
+      sha256: "sha-A",
+      sourceText: "raw-A",
+      uidValidity: 555,
+    })],
+    [],
+  );
+  await assertRejects(
+    () =>
+      model.methods.append.execute(
+        {
+          destFolder: "Dest",
+          destModel: "dest-inst",
+          sourceModel: "src-inst",
+          sourceFolder: "Source",
+          uids: [101],
+          sourceUidValidity: 999, // != captured 555
+          dryRun: false,
+          _client: () => fake,
+          _readModelData: fn,
+        },
+        context,
+      ),
+    Error,
+    "Refusing to append",
+  );
+  assertEquals(fake.appends.length, 0);
+});
+
+Deno.test("append aborts BEFORE any append on an expectedShas mismatch, proceeds on a match", async () => {
+  const raw = [
+    rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+    rawRec({ uid: 102, sha256: "sha-B", sourceText: "raw-B" }),
+  ];
+  // Mismatch -> refuse.
+  {
+    const fake = new AppendClient();
+    const { context } = makeContext();
+    const { fn } = injectReads(raw, []);
+    await assertRejects(
+      () =>
+        model.methods.append.execute(
+          {
+            destFolder: "Dest",
+            destModel: "dest-inst",
+            sourceModel: "src-inst",
+            sourceFolder: "Source",
+            uids: [101, 102],
+            expectedShas: ["sha-A", "sha-ZZZ"],
+            dryRun: false,
+            _client: () => fake,
+            _readModelData: fn,
+          },
+          context,
+        ),
+      Error,
+      "Refusing to append",
+    );
+    assertEquals(fake.appends.length, 0);
+  }
+  // Match -> proceeds (both new, no prior ledger).
+  {
+    const fake = new AppendClient({ appendUidStart: 7000 });
+    const { context, writes } = makeContext();
+    const { fn } = injectReads(raw, []);
+    await model.methods.append.execute(
+      {
+        destFolder: "Dest",
+        destModel: "dest-inst",
+        sourceModel: "src-inst",
+        sourceFolder: "Source",
+        uids: [101, 102],
+        expectedShas: ["sha-A", "sha-B"],
+        dryRun: false,
+        _client: () => fake,
+        _readModelData: fn,
+      },
+      context,
+    );
+    const w = writes.find((x) => x.spec === "appended");
+    assertEquals(w?.data.appended, 2);
+  }
+});
+
+Deno.test("append refuses when a requested UID has NO rawSource record (missing, fail-closed)", async () => {
+  const fake = new AppendClient();
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" })],
+    [],
+  );
+  // dryRun preview shows the WILL-REFUSE verdict naming the missing uid.
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101, 777], // 777 has no record
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "wouldAppend");
+  assertEquals(w?.data.willRefuse, true);
+  const reasons = w?.data.refuseReasons as Array<Record<string, unknown>>;
+  assertEquals(reasons.some((r) => r.uid === 777), true);
+});
+
+Deno.test("append is a clean idempotent no-op when every message is already present (appended 0)", async () => {
+  const fake = new AppendClient();
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" })],
+    [priorAppendedRec("appended:Dest:src:r1", "Dest", ["sha-A"])],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+      _runId: "run-z",
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.data.appended, 0);
+  assertEquals(w?.data.skippedAlreadyPresent, 1);
+  assertEquals(fake.appends.length, 0);
+  assertEquals(fake.openedReadOnly, []); // empty new-set: never even opened the lock
+});
+
+Deno.test("append records 'unverifiable' honestly when the server returns NO APPENDUID (no UIDPLUS)", async () => {
+  const fake = new AppendClient({ appendUidStart: null }); // no UIDPLUS
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" })],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.data.appended, 1); // the message WAS sent
+  const d = w?.data.discrepancies as Array<Record<string, unknown>>;
+  assertEquals(d.length, 1);
+  assertEquals(String(d[0].reason).includes("unverifiable"), true);
+});
+
+Deno.test("append records a discrepancy when an appended message is NOT found on the verify re-FETCH", async () => {
+  const fake = new AppendClient({
+    appendUidStart: 8000,
+    dropFromVerify: new Set([8000]),
+  });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" })],
+    [],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  const d = w?.data.discrepancies as Array<Record<string, unknown>>;
+  assertEquals(d.length, 1);
+  assertEquals(String(d[0].reason).includes("not found on"), true);
+});
+
+Deno.test("append (append-partial) a mid-loop APPEND throw persists appendedSoFar + error BEFORE rethrow", async () => {
+  const fake = new AppendClient({
+    appendUidStart: 9000,
+    throwOnAppendIndex: 1,
+  });
+  const { context, writes } = makeContext();
+  const { fn } = injectReads(
+    [
+      rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" }),
+      rawRec({ uid: 102, sha256: "sha-B", sourceText: "raw-B" }),
+    ],
+    [],
+  );
+  await assertRejects(
+    () =>
+      model.methods.append.execute(
+        {
+          destFolder: "Dest",
+          destModel: "dest-inst",
+          sourceModel: "src-inst",
+          sourceFolder: "Source",
+          uids: [101, 102],
+          dryRun: false,
+          _client: () => fake,
+          _readModelData: fn,
+          _runId: "run-fail",
+        },
+        context,
+      ),
+    Error,
+    "synthetic append failure",
+  );
+  // The partial evidence was persisted under the unique per-run ledger key.
+  const w = writes.find((x) => x.spec === "appended");
+  assertEquals(w?.name, "appended:Dest:src-inst:run-fail");
+  assertEquals(w?.data.appended, 1); // the first landed before the throw
+  assertEquals(w?.data.appendedSoFar, 1);
+  assertEquals(typeof w?.data.error, "string");
+  const items = w?.data.items as Array<Record<string, unknown>>;
+  assertEquals(items.length, 1);
+  assertEquals(items[0].uid, 101);
 });
