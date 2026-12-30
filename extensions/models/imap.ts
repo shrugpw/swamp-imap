@@ -626,6 +626,12 @@ const WouldAppendSchema = z.object({
     "Resolved full captures skipped because their sha256 is already in the " +
       "cumulative append ledger for this (destModel,destFolder).",
   ),
+  skippedIntraBatchDuplicate: z.number().int().describe(
+    "Resolved full captures skipped as a sha256 content-duplicate of an " +
+      "EARLIER item in THIS batch (deduped intra-batch). Witnessed so the " +
+      "counts reconcile (resolvedCount = wouldAppendCount + alreadyPresentCount " +
+      "+ skippedIntraBatchDuplicate) and a collapsed duplicate is never silent.",
+  ),
   items: z.array(AppendItemSchema).describe(
     "The would-append set (genuinely new). Empty when willRefuse=true.",
   ),
@@ -654,7 +660,16 @@ const AppendedSchema = z.object({
   resolvedCount: z.number().int(),
   appended: z.number().int().describe("How many messages actually landed"),
   skippedAlreadyPresent: z.number().int().describe(
-    "Resolved full captures skipped as already landed (content identity).",
+    "Resolved full captures skipped as already landed (content identity) " +
+      "across prior runs -- a VERIFIED landing only (a prior run's unverified " +
+      "/ discrepancy sha256 is excluded from the landed union, so it stays " +
+      "retriable).",
+  ),
+  skippedIntraBatchDuplicate: z.number().int().describe(
+    "Resolved full captures skipped as a sha256 content-duplicate of an " +
+      "EARLIER item in THIS batch. Witnessed so the counts reconcile " +
+      "(resolvedCount = appended + skippedAlreadyPresent + " +
+      "skippedIntraBatchDuplicate) and a collapsed duplicate is never silent.",
   ),
   strippedFlags: z.array(z.string()).describe(
     "Distinct non-settable flags (\\Recent/\\*) stripped from the appended " +
@@ -5091,9 +5106,14 @@ export const model = {
         }
 
         const willRefuse = refuseReasons.length > 0;
+        // sourceFolder is part of the key so a preview for one (dest, source,
+        // sourceFolder) never overwrites a preview for a different sourceFolder
+        // (S1-F2). The cross-run landed union reads ALL `appended` records and
+        // filters by destFolder attribute, so this key change does not affect
+        // dedup.
         const name = `${folderSlug(destFolder)}:${
           folderSlug(args.sourceModel)
-        }`;
+        }:${folderSlug(sourceFolder)}`;
 
         // dryRun=false whole-call REFUSE: fail-closed, no session, ZERO
         // mutation, nothing appended (preview == apply: the dryRun below
@@ -5148,6 +5168,7 @@ export const model = {
                 resolvedCount,
                 wouldAppendCount: 0,
                 alreadyPresentCount: 0,
+                skippedIntraBatchDuplicate: 0,
                 items: [],
                 totalBytes: 0,
                 retrievedAt: new Date().toISOString(),
@@ -5157,15 +5178,35 @@ export const model = {
           }
 
           // ---- CUMULATIVE cross-run landed set (content-identity UNION) ----
+          // Only a VERIFIED prior landing enters the landed set: a sha256 whose
+          // item is listed in that record's discrepancies[] (unverifiable / not
+          // found on re-FETCH) is EXCLUDED, so a verify-failed landing stays
+          // RETRIABLE on a re-run rather than being treated-as-landed and
+          // blocked by the ledger (S1-F1). items[] still carries every appended
+          // message for audit; the exclusion is only for the dedup union.
           const landed = new Set<string>();
           {
             const prior = await readModelData(args.destModel, "appended");
             for (const rec of prior) {
               const a = rec.attributes;
               if (!a || a.destFolder !== destFolder) continue;
+              const discrepantUids = new Set<number>();
+              const discrepancies = Array.isArray(a.discrepancies)
+                ? a.discrepancies
+                : [];
+              for (const d of discrepancies) {
+                const u = (d as { uid?: unknown })?.uid;
+                if (typeof u === "number") discrepantUids.add(u);
+              }
               const items = Array.isArray(a.items) ? a.items : [];
               for (const it of items) {
-                const sha = (it as { sha256?: unknown })?.sha256;
+                const rec2 = it as { sha256?: unknown; uid?: unknown };
+                const sha = rec2?.sha256;
+                const uid = rec2?.uid;
+                // Exclude an unverified/discrepancy landing from the union.
+                if (typeof uid === "number" && discrepantUids.has(uid)) {
+                  continue;
+                }
                 if (typeof sha === "string") landed.add(sha);
               }
             }
@@ -5175,9 +5216,15 @@ export const model = {
           const seen = new Set<string>();
           const toAppend: RawSource[] = [];
           let alreadyPresentCount = 0;
+          let skippedIntraBatchDuplicate = 0;
           for (const r of resolved) {
             const sha = r.sha256 as string;
-            if (seen.has(sha)) continue; // intra-batch duplicate
+            if (seen.has(sha)) {
+              // Intra-batch content duplicate: WITNESSED (counted), never
+              // silently dropped (S2-F1/S1-F4). Dedup semantics unchanged.
+              skippedIntraBatchDuplicate++;
+              continue;
+            }
             seen.add(sha);
             if (landed.has(sha)) {
               alreadyPresentCount++;
@@ -5222,6 +5269,7 @@ export const model = {
                 resolvedCount,
                 wouldAppendCount: toAppend.length,
                 alreadyPresentCount,
+                skippedIntraBatchDuplicate,
                 items,
                 totalBytes,
                 retrievedAt: new Date().toISOString(),
@@ -5231,7 +5279,13 @@ export const model = {
           }
 
           // ---- dryRun=false: the SOLE mutate path ----
-          const runId = args._runId ?? new Date().toISOString();
+          // runId carries a random suffix so the per-run ledger key is UNIQUE
+          // unconditionally -- never relying on wall-clock millisecond
+          // resolution (two same-ms runs would otherwise collide and the second
+          // would overwrite the first's ledger record, reopening the dup
+          // window) (S2-F2). `_runId` is the deterministic test seam.
+          const runId = args._runId ??
+            `${new Date().toISOString()}-${crypto.randomUUID()}`;
           const ledgerName = `appended:${name}:${folderSlug(runId)}`;
 
           // Empty new-set: clean idempotent no-op (mirrors move's 0-case).
@@ -5249,6 +5303,7 @@ export const model = {
                 resolvedCount,
                 appended: 0,
                 skippedAlreadyPresent: alreadyPresentCount,
+                skippedIntraBatchDuplicate,
                 strippedFlags: [...allStripped],
                 items: [],
                 discrepancies: [],
@@ -5306,6 +5361,7 @@ export const model = {
                     resolvedCount,
                     appended: appendedItems.length,
                     skippedAlreadyPresent: alreadyPresentCount,
+                    skippedIntraBatchDuplicate,
                     strippedFlags: [...allStripped],
                     items: appendedItems,
                     discrepancies: [],
@@ -5374,6 +5430,7 @@ export const model = {
                 resolvedCount,
                 appended: appendedItems.length,
                 skippedAlreadyPresent: alreadyPresentCount,
+                skippedIntraBatchDuplicate,
                 strippedFlags: [...allStripped],
                 items: appendedItems,
                 discrepancies,

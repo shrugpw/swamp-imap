@@ -4664,10 +4664,52 @@ Deno.test("append (HIGH) cross-run dedup reads the CUMULATIVE UNION of prior app
     context,
   );
   const w = writes.find((x) => x.spec === "appended");
-  assertEquals(w?.name, "appended:Dest:src-inst:run-x");
+  assertEquals(w?.name, "appended:Dest:src-inst:Source:run-x");
   assertEquals(w?.data.appended, 0); // UNION caught both -> nothing re-appended
   assertEquals(w?.data.skippedAlreadyPresent, 2);
   assertEquals(fake.appends.length, 0); // proves the union read (not latest-only)
+});
+
+Deno.test("append (S1-F1) EXCLUDES a prior unverified/discrepancy landing from the landed union, so it stays RETRIABLE", async () => {
+  const fake = new AppendClient({ appendUidStart: 3100 });
+  const { context, writes } = makeContext();
+  // Prior appended record: uid 101 / sha-A landed but is in discrepancies[]
+  // (unverifiable). The landed union must EXCLUDE sha-A so a re-run retries it.
+  const prior: DataRecord = {
+    name: "appended:Dest:src:r1",
+    specName: "appended",
+    attributes: {
+      destFolder: "Dest",
+      items: [{ uid: 101, sha256: "sha-A" }],
+      discrepancies: [{
+        uid: 101,
+        reason: "unverifiable: server returned no APPENDUID (no UIDPLUS)",
+      }],
+    },
+  };
+  const { fn } = injectReads(
+    [rawRec({ uid: 101, sha256: "sha-A", sourceText: "raw-A" })],
+    [prior],
+  );
+  await model.methods.append.execute(
+    {
+      destFolder: "Dest",
+      destModel: "dest-inst",
+      sourceModel: "src-inst",
+      sourceFolder: "Source",
+      uids: [101],
+      dryRun: false,
+      _client: () => fake,
+      _readModelData: fn,
+      _runId: "run-retry",
+    },
+    context,
+  );
+  const w = writes.find((x) => x.spec === "appended");
+  // sha-A was a discrepancy last run -> NOT in the landed union -> re-appended.
+  assertEquals(w?.data.appended, 1);
+  assertEquals(w?.data.skippedAlreadyPresent, 0);
+  assertEquals(fake.appends.length, 1);
 });
 
 Deno.test("append (dryRun=false) appends only the NEW messages, preserves flags/internaldate, verifies by APPENDUID", async () => {
@@ -4785,6 +4827,16 @@ Deno.test("append de-dupes the resolved set by sha256 INTRA-batch (two UIDs, sam
   const w = writes.find((x) => x.spec === "appended");
   assertEquals(w?.data.appended, 1);
   assertEquals(fake.appends.length, 1);
+  // S2-F1/S1-F4: the collapsed duplicate is WITNESSED (counted), never silent,
+  // and the counts reconcile: resolvedCount == appended + skippedAlreadyPresent
+  // + skippedIntraBatchDuplicate.
+  assertEquals(w?.data.skippedIntraBatchDuplicate, 1);
+  assertEquals(w?.data.resolvedCount, 2);
+  assertEquals(
+    (w?.data.appended as number) + (w?.data.skippedAlreadyPresent as number) +
+      (w?.data.skippedIntraBatchDuplicate as number),
+    w?.data.resolvedCount,
+  );
 });
 
 Deno.test("append is safe with a NULL Message-ID (identity is sha256 content, not Message-ID)", async () => {
@@ -5230,11 +5282,42 @@ Deno.test("append (append-partial) a mid-loop APPEND throw persists appendedSoFa
   );
   // The partial evidence was persisted under the unique per-run ledger key.
   const w = writes.find((x) => x.spec === "appended");
-  assertEquals(w?.name, "appended:Dest:src-inst:run-fail");
+  assertEquals(w?.name, "appended:Dest:src-inst:Source:run-fail");
   assertEquals(w?.data.appended, 1); // the first landed before the throw
   assertEquals(w?.data.appendedSoFar, 1);
   assertEquals(typeof w?.data.error, "string");
   const items = w?.data.items as Array<Record<string, unknown>>;
   assertEquals(items.length, 1);
   assertEquals(items[0].uid, 101);
+});
+
+Deno.test("append (S2-F2) two runs with NO _runId get DISTINCT ledger keys (per-run key unique, not millisecond-only)", async () => {
+  // Without the deterministic _runId seam, production derives runId from the
+  // clock PLUS a random suffix. Two back-to-back runs must never collide (which
+  // would overwrite the first run's ledger record and reopen the dup window).
+  const keys: string[] = [];
+  for (let n = 0; n < 2; n++) {
+    const fake = new AppendClient({ appendUidStart: 10000 + n * 100 });
+    const { context, writes } = makeContext();
+    const { fn } = injectReads(
+      [rawRec({ uid: 500 + n, sha256: `sha-${n}`, sourceText: `raw-${n}` })],
+      [],
+    );
+    await model.methods.append.execute(
+      {
+        destFolder: "Dest",
+        destModel: "dest-inst",
+        sourceModel: "src-inst",
+        sourceFolder: "Source",
+        uids: [500 + n],
+        dryRun: false,
+        _client: () => fake,
+        _readModelData: fn,
+        // no _runId -> production key derivation (clock + random suffix)
+      },
+      context,
+    );
+    keys.push(writes.find((x) => x.spec === "appended")?.name as string);
+  }
+  assertEquals(keys[0] !== keys[1], true); // distinct, unconditionally
 });

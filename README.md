@@ -118,6 +118,19 @@ lock and release (never CLOSE on a read-write box, which would implicit-expunge
   > ledger write, datastore-sync visibility between serial runs) are mitigated
   > by the per-run append-only ledger plus a `swamp data datastore sync --pull`
   > before each run.
+  >
+  > **Pre-backfill live verify (one unverified seam):** the capture-to-append
+  > byte path is proven faithful at the unit level (the captured base64 is
+  > decoded and byte-compared; `sha256` is computed over the same bytes), but
+  > the real default adapter hands a `Uint8Array` to imapflow's `client.append`,
+  > which is exercised by no unit test (the live dryRun is deferred). Before any
+  > real backfill, run a live `append` dryRun/apply on a throwaway message and
+  > re-FETCH its source, comparing the landed message's sha256 against the
+  > captured `rawSource.sha256`, to confirm the adapter preserves the exact
+  > bytes. (A separate pre-existing caveat: like `messageBody`/`attachment`,
+  > `rawSource` keys on `folderSlug(folder)`, so two source folders that
+  > collapse to the same slug would share a key -- a theoretical collision
+  > inherited from the existing keying scheme, not specific to append.)
 
 ## Example
 
